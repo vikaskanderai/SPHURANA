@@ -1,0 +1,313 @@
+import { Router } from "express";
+import pkg from "pg";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { sslOptionFor } from "../pgSsl.js";
+import { tagInternal } from "../internalQueryTag.js";
+
+const { Pool } = pkg;
+const execFileAsync = promisify(execFile);
+
+export const diffRouter = Router();
+
+function poolConfig(side) {
+  const { host, port, database, user, password, ssl } = side || {};
+  return {
+    host,
+    port: Number(port) || 5432,
+    database,
+    user,
+    password,
+    ssl: sslOptionFor(ssl),
+    connectionTimeoutMillis: 5000,
+    max: 3,
+  };
+}
+
+// Pulled straight from pg_catalog rather than information_schema so a single
+// round trip per category gives everything needed to diff, with no N+1
+// lookups for object definitions (pg_get_functiondef, pg_get_viewdef, etc.
+// are all computed inline in the listing query itself).
+async function fetchFullSchema(pool) {
+  const [tableCols, viewRows, routineRows, typeRows, indexRows] = await Promise.all([
+    pool.query(tagInternal(`
+      SELECT n.nspname AS schema, c.relname AS table_name, a.attname AS column_name, a.attnum AS ordinal,
+        format_type(a.atttypid, a.atttypmod) AS data_type,
+        NOT a.attnotnull AS nullable,
+        pg_get_expr(d.adbin, d.adrelid) AS column_default
+      FROM pg_attribute a
+      JOIN pg_class c ON c.oid = a.attrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+      WHERE c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped
+        AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+      ORDER BY n.nspname, c.relname, a.attnum
+    `)),
+    pool.query(tagInternal(`
+      SELECT table_schema AS schema, table_name AS name,
+        pg_get_viewdef(format('%I.%I', table_schema, table_name)::regclass, true) AS def
+      FROM information_schema.views
+      WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+    `)),
+    pool.query(tagInternal(`
+      SELECT n.nspname AS schema, p.proname AS name, p.prokind,
+        pg_get_functiondef(p.oid) AS def,
+        format('%I.%I(%s)', n.nspname, p.proname, pg_get_function_identity_arguments(p.oid)) AS signature
+      FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND p.prokind IN ('f', 'p')
+    `)),
+    pool.query(tagInternal(`
+      SELECT n.nspname AS schema, t.typname AS name,
+        CASE t.typtype
+          WHEN 'e' THEN (
+            SELECT 'CREATE TYPE ' || format('%I.%I', n.nspname, t.typname) || ' AS ENUM (' ||
+              string_agg(quote_literal(e.enumlabel), ', ' ORDER BY e.enumsortorder) || ');'
+            FROM pg_enum e WHERE e.enumtypid = t.oid
+          )
+          WHEN 'd' THEN
+            'CREATE DOMAIN ' || format('%I.%I', n.nspname, t.typname) || ' AS ' || format_type(t.typbasetype, t.typtypmod)
+            || CASE WHEN t.typnotnull THEN ' NOT NULL' ELSE '' END
+            || CASE WHEN t.typdefault IS NOT NULL THEN ' DEFAULT ' || t.typdefault ELSE '' END || ';'
+          ELSE (
+            SELECT 'CREATE TYPE ' || format('%I.%I', n.nspname, t.typname) || ' AS (' ||
+              string_agg(format('%I %s', a.attname, format_type(a.atttypid, a.atttypmod)), ', ' ORDER BY a.attnum) || ');'
+            FROM pg_attribute a WHERE a.attrelid = t.typrelid AND a.attnum > 0 AND NOT a.attisdropped
+          )
+        END AS ddl
+      FROM pg_type t
+      JOIN pg_namespace n ON n.oid = t.typnamespace
+      LEFT JOIN pg_class c ON c.oid = t.typrelid
+      WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+        AND (t.typtype IN ('e', 'd') OR (t.typtype = 'c' AND c.relkind = 'c'))
+    `)),
+    pool.query(tagInternal(`
+      SELECT schemaname AS schema, indexname AS name, indexdef
+      FROM pg_indexes
+      WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+    `)),
+  ]);
+
+  const tables = new Map();
+  for (const row of tableCols.rows) {
+    const key = `${row.schema}.${row.table_name}`;
+    if (!tables.has(key)) tables.set(key, { schema: row.schema, name: row.table_name, columns: [] });
+    tables.get(key).columns.push({
+      name: row.column_name, dataType: row.data_type,
+      nullable: row.nullable, default: row.column_default,
+    });
+  }
+
+  const views = new Map(viewRows.rows.map(r => [`${r.schema}.${r.name}`, r]));
+  const functions = new Map(routineRows.rows.filter(r => r.prokind === "f").map(r => [`${r.schema}.${r.name}`, r]));
+  const procedures = new Map(routineRows.rows.filter(r => r.prokind === "p").map(r => [`${r.schema}.${r.name}`, r]));
+  const types = new Map(typeRows.rows.map(r => [`${r.schema}.${r.name}`, r]));
+  const indexes = new Map(indexRows.rows.map(r => [`${r.schema}.${r.name}`, r]));
+
+  return { tables, views, functions, procedures, types, indexes };
+}
+
+// Plain LCS line diff — fine for DDL-sized text (tens to low hundreds of
+// lines). Falls back to a blunt "replace" for pathologically large objects
+// so a huge system view can't blow up the O(n*m) DP table.
+function diffLines(oldText, newText) {
+  const a = (oldText || "").split("\n");
+  const b = (newText || "").split("\n");
+  if (a.length * b.length > 400000) {
+    return [...a.map(t => ({ m: "-", t })), ...b.map(t => ({ m: "+", t }))];
+  }
+  const n = a.length, m = b.length;
+  const dp = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+  const lines = [];
+  let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) { lines.push({ m: " ", t: a[i] }); i++; j++; }
+    else if (dp[i + 1][j] >= dp[i][j + 1]) { lines.push({ m: "-", t: a[i] }); i++; }
+    else { lines.push({ m: "+", t: b[j] }); j++; }
+  }
+  while (i < n) { lines.push({ m: "-", t: a[i] }); i++; }
+  while (j < m) { lines.push({ m: "+", t: b[j] }); j++; }
+  return lines;
+}
+
+// Full pg_dump DDL for one table, for the side-by-side DISPLAY only — not
+// used for the migration script itself (which uses the leaner DROP/ALTER
+// statements below). Returns null on failure so a permissions issue on one
+// table degrades to the column-only view instead of failing the whole
+// compare.
+async function dumpTableDDL(side, schema, name) {
+  const { host, port, user, password } = poolConfig(side);
+  try {
+    const { stdout } = await execFileAsync("pg_dump", [
+      "--schema-only", "--no-owner", "--no-privileges",
+      "-h", host, "-p", String(port), "-U", user, "-d", side.database,
+      "-t", `"${schema}"."${name}"`,
+    ], { env: { ...process.env, PGPASSWORD: password }, maxBuffer: 10 * 1024 * 1024 });
+    return stdout.split("\n")
+      .filter(l => { const x = l.trim(); return x !== "" && !x.startsWith("--") && !x.startsWith("SET ") && !x.startsWith("SELECT pg_catalog.set_config") && !x.startsWith("\\restrict") && !x.startsWith("\\unrestrict"); })
+      .join("\n").trim();
+  } catch {
+    return null;
+  }
+}
+
+function diffTableColumns(s, t) {
+  const sCols = new Map(s.columns.map(c => [c.name, c]));
+  const tCols = new Map(t.columns.map(c => [c.name, c]));
+  const qname = `${t.schema}.${t.name}`;
+  const lines = [];
+  for (const [name, tc] of tCols) {
+    const sc = sCols.get(name);
+    if (!sc) {
+      let def = `ADD COLUMN ${name} ${tc.dataType}`;
+      if (!tc.nullable) def += " NOT NULL";
+      if (tc.default) def += ` DEFAULT ${tc.default}`;
+      lines.push({ m: "+", t: `ALTER TABLE ${qname} ${def};` });
+    }
+  }
+  for (const [name, sc] of sCols) {
+    if (!tCols.has(name)) lines.push({ m: "-", t: `ALTER TABLE ${qname} DROP COLUMN ${sc.name};` });
+  }
+  for (const [name, tc] of tCols) {
+    const sc = sCols.get(name);
+    if (!sc) continue;
+    if (sc.dataType !== tc.dataType) lines.push({ m: "+", t: `ALTER TABLE ${qname} ALTER COLUMN ${name} TYPE ${tc.dataType};` });
+    if (sc.nullable !== tc.nullable) lines.push({ m: "+", t: `ALTER TABLE ${qname} ALTER COLUMN ${name} ${tc.nullable ? "DROP NOT NULL" : "SET NOT NULL"};` });
+    if (sc.default !== tc.default) {
+      lines.push({ m: "+", t: tc.default
+        ? `ALTER TABLE ${qname} ALTER COLUMN ${name} SET DEFAULT ${tc.default};`
+        : `ALTER TABLE ${qname} ALTER COLUMN ${name} DROP DEFAULT;` });
+    }
+  }
+  if (lines.length === 0) return null;
+  return { lines, sql: lines.map(l => l.t).join("\n") };
+}
+
+const REMOVE_TYPE_ORDER = { procedure: 0, function: 1, view: 2, index: 3, table: 4, type: 5 };
+const CREATE_TYPE_ORDER = { type: 0, table: 1, index: 2, view: 3, function: 4, procedure: 5 };
+const CHANGE_PHASE = { removed: 0, modified: 1, added: 2 };
+
+diffRouter.post("/compare", async (req, res) => {
+  const { source, target } = req.body || {};
+  if (!source?.host || !source?.database || !target?.host || !target?.database) {
+    return res.status(400).json({ error: "Both a source and a target connection are required." });
+  }
+
+  const sourcePool = new Pool(poolConfig(source));
+  const targetPool = new Pool(poolConfig(target));
+
+  try {
+    try {
+      await sourcePool.query(tagInternal("SELECT 1"));
+    } catch (err) {
+      return res.status(400).json({ error: `Source connection failed: ${err.message}` });
+    }
+    try {
+      await targetPool.query(tagInternal("SELECT 1"));
+    } catch (err) {
+      return res.status(400).json({ error: `Target connection failed: ${err.message}` });
+    }
+
+    const [src, tgt] = await Promise.all([fetchFullSchema(sourcePool), fetchFullSchema(targetPool)]);
+    const results = [];
+
+    // Tables: column-level diff drives the migration `sql` (lean ALTER
+    // statements), but the `lines` shown in the side-by-side view come from
+    // full pg_dump DDL on whichever side(s) the table exists on — full
+    // context (including constraints/PK/FK the column scan doesn't cover),
+    // not just the delta. Falls back to the column-only view if a dump fails.
+    const tableKeys = new Set([...src.tables.keys(), ...tgt.tables.keys()]);
+    for (const key of tableKeys) {
+      const s = src.tables.get(key), t = tgt.tables.get(key);
+      if (!s && t) {
+        const ddl = await dumpTableDDL(target, t.schema, t.name);
+        const text = ddl ?? `-- (full definition unavailable)`;
+        results.push({ name: key, type: "table", change: "added", lines: text.split("\n").map(l => ({ m: "+", t: l })), sql: ddl ?? text });
+      } else if (s && !t) {
+        const sql = `DROP TABLE IF EXISTS "${s.schema}"."${s.name}";`;
+        const ddl = await dumpTableDDL(source, s.schema, s.name);
+        const text = ddl ?? sql;
+        results.push({ name: key, type: "table", change: "removed", lines: text.split("\n").map(l => ({ m: "-", t: l })), sql });
+      } else {
+        const diff = diffTableColumns(s, t);
+        if (diff) {
+          const [sDdl, tDdl] = await Promise.all([dumpTableDDL(source, s.schema, s.name), dumpTableDDL(target, t.schema, t.name)]);
+          const lines = (sDdl && tDdl) ? diffLines(sDdl, tDdl) : diff.lines;
+          results.push({ name: key, type: "table", change: "modified", lines, sql: diff.sql });
+        }
+      }
+    }
+
+    // Views, functions, procedures, types, indexes: generic add/remove/modify
+    // by comparing definition text, using the same drop-then-create
+    // convention as the Script Generator for anything that changed.
+    const kinds = [
+      { key: "views", type: "view",
+        buildCreate: r => `CREATE VIEW ${r.schema}.${r.name} AS\n${r.def};`,
+        buildDrop: r => `DROP VIEW IF EXISTS "${r.schema}"."${r.name}";`,
+        defText: r => r.def },
+      { key: "functions", type: "function",
+        buildCreate: r => `${r.def};`,
+        buildDrop: r => `DROP ROUTINE IF EXISTS ${r.signature};`,
+        defText: r => r.def },
+      { key: "procedures", type: "procedure",
+        buildCreate: r => `${r.def};`,
+        buildDrop: r => `DROP ROUTINE IF EXISTS ${r.signature};`,
+        defText: r => r.def },
+      { key: "types", type: "type",
+        buildCreate: r => r.ddl,
+        buildDrop: r => `DROP TYPE IF EXISTS "${r.schema}"."${r.name}";`,
+        defText: r => r.ddl },
+      { key: "indexes", type: "index",
+        buildCreate: r => `${r.indexdef.replace(/^(CREATE(?: UNIQUE)? INDEX) /, "$1 IF NOT EXISTS ")};`,
+        buildDrop: r => `DROP INDEX IF EXISTS "${r.schema}"."${r.name}";`,
+        defText: r => r.indexdef },
+    ];
+
+    for (const { key, type, buildCreate, buildDrop, defText } of kinds) {
+      const sMap = src[key], tMap = tgt[key];
+      const allKeys = new Set([...sMap.keys(), ...tMap.keys()]);
+      for (const objKey of allKeys) {
+        const s = sMap.get(objKey), t = tMap.get(objKey);
+        if (!s && t) {
+          const sql = buildCreate(t);
+          results.push({ name: objKey, type, change: "added", lines: sql.split("\n").map(l => ({ m: "+", t: l })), sql });
+        } else if (s && !t) {
+          // Display the full original definition (not just the terse DROP
+          // that's actually used for `sql`) so removed objects get the same
+          // full-context side-by-side view as added ones.
+          const sql = buildDrop(s);
+          const displayText = buildCreate(s);
+          results.push({ name: objKey, type, change: "removed", lines: displayText.split("\n").map(l => ({ m: "-", t: l })), sql });
+        } else if (defText(s) !== defText(t)) {
+          const lines = diffLines(defText(s), defText(t));
+          const sql = `${buildDrop(s)}\n${buildCreate(t)}`;
+          results.push({ name: objKey, type, change: "modified", lines, sql });
+        }
+      }
+    }
+
+    results.sort((a, b) => (CREATE_TYPE_ORDER[a.type] ?? 99) - (CREATE_TYPE_ORDER[b.type] ?? 99) || a.name.localeCompare(b.name));
+
+    const migrationSql = [...results]
+      .sort((a, b) => {
+        const phaseDiff = CHANGE_PHASE[a.change] - CHANGE_PHASE[b.change];
+        if (phaseDiff !== 0) return phaseDiff;
+        const order = a.change === "removed" ? REMOVE_TYPE_ORDER : CREATE_TYPE_ORDER;
+        return (order[a.type] ?? 99) - (order[b.type] ?? 99);
+      })
+      .map(r => `-- ${r.name} (${r.change})\n${r.sql}`)
+      .join("\n\n");
+
+    const summary = results.reduce((acc, r) => { acc[r.change] = (acc[r.change] || 0) + 1; return acc; }, {});
+    res.json({ diffs: results, migrationSql, summary });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  } finally {
+    await Promise.all([sourcePool.end().catch(() => {}), targetPool.end().catch(() => {})]);
+  }
+});

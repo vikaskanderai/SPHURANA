@@ -1,0 +1,213 @@
+# How Sphurana actually works
+
+A map of what happens end-to-end, so you don't have to reread the source to remember. See [README.md](README.md) for setup/running.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Browser["Browser<br/>(React app, :5173)"] -- "fetch /api/*<br/>(Vite proxy)" --> API["Express API<br/>(:4000)"]
+    API -- "session cookie" --> Session["express-session<br/>(in-memory)"]
+    API -- "per-session Pool lookup" --> Store["connectionStore.js<br/>(in-memory Map)"]
+    Store -- "pg.Pool" --> PG[("Target Postgres")]
+```
+
+The frontend never talks to Postgres directly — it can't; browsers can't open raw TCP sockets. Every database operation goes: browser → Express route → a `pg.Pool` held server-side → Postgres.
+
+## Session lifecycle
+
+1. **Login** (`POST /api/auth/login`, [auth.js](server/routes/auth.js)) checks credentials against `.env` values and sets `req.session.user`. This is a session for *the Sphurana app itself* — separate from any Postgres connection.
+2. **Connect** (`POST /api/db/connect`, [db.js](server/routes/db.js)) opens a real `pg.Pool` to whatever host/port/database/user was entered, runs `SELECT 1` to confirm it works, then stores the pool in [connectionStore.js](server/connectionStore.js) keyed by `req.sessionID` under the name `"primary"`.
+3. **Every subsequent request** (Activity Monitor polls, etc.) looks up that same session's `"primary"` pool and reuses it — no new connection per request.
+4. **Sign out** (`POST /api/auth/logout`) destroys the session *and* calls `closeAllConnections`, which calls `pool.end()` on everything stored for that session. Nothing is left dangling on the Postgres server afterward (verified — see below).
+
+Why the pool isn't just "in the session": `express-session` serializes session data (to memory/a store); a live `pg.Pool` object with open sockets can't be serialized. So it lives in a plain `Map` in `connectionStore.js`, addressed by session ID, alongside the (serializable) session cookie that identifies which entry belongs to which browser.
+
+## Activity Monitor data flow
+
+```mermaid
+sequenceDiagram
+    participant UI as ActivityModule.jsx
+    participant API as /api/activity
+    participant PG as pg_stat_activity
+
+    loop every 2s while "monitoring"
+        UI->>API: GET /api/activity
+        API->>PG: SELECT ... WHERE backend_type='client backend'
+        PG-->>API: raw rows (state, wait_event, query, ...)
+        API->>API: derive active/waiting/idletx/idle
+        API-->>UI: shaped rows
+    end
+    UI->>API: POST /api/activity/:pid/terminate
+    API->>PG: SELECT pg_terminate_backend(pid)
+```
+
+**What this shows:** a live snapshot of what's happening on the server *right now* — one row per connected client backend, refreshed every 2 seconds.
+
+**What it doesn't show:** history. `pg_stat_activity.query` only ever holds a backend's *most recently executed* statement — Postgres overwrites it on every new query, there's no buffer. Combined with the 2-second poll interval, fast queries between polls can be missed entirely. This is why the real-time query log stream (below) exists as a separate feature — it's the answer to "what actually ran," not "what's running now."
+
+The `state` badge shown in the UI isn't a raw Postgres column — it's derived: a session blocked on a lock still reports `state = 'active'` from Postgres's own point of view, so the query explicitly checks `wait_event_type = 'Lock'` and overrides the badge to `waiting`. See the `CASE` logic in [activity.js](server/routes/activity.js) for the full mapping.
+
+## Feature status
+
+| Feature | Status | Notes |
+|---|---|---|
+| Login | Real | Checked against `.env`, session-based |
+| Connect — Manual entry | Real | Actually tests/opens a `pg.Pool` |
+| Connect — Scan network | Real | Real TCP sweep of the local subnet(s) + Postgres handshake verification (see below) |
+| Activity Monitor — live sessions | Real | Polls `pg_stat_activity`, real kill button |
+| Activity Monitor — query log stream | Real | Tails the Postgres log file directly (see below) — captures full query history, not just a snapshot |
+| Script Generator | Real | Real schema browsing + `pg_dump`/`pg_get_functiondef` DDL generation (see below) |
+| Schema Diff | Real | Compares two independently-connected databases and generates a real migration script (see below) |
+
+## Network scanning (real subnet discovery)
+
+`POST /api/network/scan` ([networkScan.js](server/networkScan.js), [routes/networkScan.js](server/routes/networkScan.js)) does a genuine two-stage discovery, not a lookup against a fixed list:
+
+1. **Enumerate local subnets** — `os.networkInterfaces()`, filtered to non-internal IPv4 interfaces, each turned into its usable host range (network/broadcast addresses excluded) from the real netmask. Capped at 1024 hosts per interface as a safety net against an unexpectedly large reported netmask.
+2. **Stage 1 — raw TCP sweep**: a plain `net.Socket` connect attempt against every (host, port) pair in range, 40 at a time, 300ms timeout each. This only proves *something* is listening on that port — for a /24 across the default 4 ports it finishes in a few seconds. Ports default to `[5432, 5433, 5434, 5435]` ([DEFAULT_PORTS](server/networkScan.js)), not just 5432 — two Postgres instances can't share a port, so multiple local instances (different major versions, a Dockerized one next to a native one, etc.) are common and each needs its own. Missing this exact scenario was a real bug: a second local instance on 5433 was invisible until the scanner checked more than one port.
+3. **Stage 2 — Postgres verification**: only the (typically tiny) set of hosts with the port open get a real connection attempt with bogus credentials. A genuine Postgres server replies with a specific wire-protocol authentication error (a 5-character SQLSTATE code, e.g. `28P01` "password authentication failed"); anything else — a web server, some other TCP service, a stale connection that just accepted and went silent — doesn't produce one and gets excluded. A reverse DNS lookup (best-effort, `null` if there's no PTR record) supplies a friendly hostname where available.
+
+**A real bug found while building this**: the bogus password used for stage 2 was initially an empty string. `pg`'s own SASL/SCRAM client rejects an empty password *locally* before ever contacting the server, so every real Postgres server was being misclassified as "not confirmed" — the opposite of a false positive, a false *negative* that would have silently hidden every genuine hit. Fixed by using a non-empty (still-bogus) password so the handshake actually reaches the server and gets a real SQLSTATE back.
+
+**Why stage 2 needs its own timeout, separate from `connectionTimeoutMillis`**: that option only bounds the initial TCP connect. A service that accepts the connection but never sends a valid reply (rather than actively refusing or resetting it) can hang past that point waiting for a handshake that will never come. Stage 2 wraps the whole verification in `Promise.race` against a hard timeout for this reason.
+
+**The scanning machine's own instance is included, deliberately, two ways**: the subnet sweep no longer skips our own LAN IP (a Postgres bound to `0.0.0.0` is genuinely reachable there, same as from any other host), and `127.0.0.1` is checked as an explicit extra target regardless of subnet enumeration. That second one matters more than it looks — a Postgres bound only to `listen_addresses = 'localhost'` (a very common default for a dev instance running on the same machine as Sphurana) is *never* reachable via a LAN sweep at all, only via the loopback address directly, and the loopback network interface has no meaningful "subnet" to enumerate the normal way. An earlier version of this excluded both, on the reasoning that matching yourself is just noise — that was wrong: it made "the Postgres running right here" invisible to the one tool meant to find it.
+
+**But showing both hits for the same local port is confusing, not useful** — `127.0.0.1:5432` and `10.117.251.220:5432` (when both resolve to the scanning machine) are the same physical server, and a discovery list showing "two servers" that turn out to be one is worse than the invisibility problem above. `getOwnIPv4Addresses()` identifies which discovered hosts are the scanning machine's own interfaces; when a LAN hit and a loopback hit exist for the same port, only the LAN one survives (it additionally proves the server is reachable from *other* machines, which loopback alone doesn't) and its `hostname` gets `(this machine)` appended so it's unambiguous. If only the loopback hit exists — Postgres bound to localhost only — that one stays, since it's the only way in, not a redundant duplicate of anything.
+
+## Query log streaming (real query history)
+
+Unlike the live-sessions view, this captures *every* statement that runs, by turning on Postgres's own statement logging and tailing the log file — the same approach the original Sphurana prototype used.
+
+```mermaid
+sequenceDiagram
+    participant UI as Query Log panel
+    participant API as /api/logstream
+    participant PG as Postgres
+
+    UI->>API: POST /start
+    API->>PG: snapshot current log_min_duration_statement / log_line_prefix / logging_collector
+    API->>PG: ALTER SYSTEM SET log_min_duration_statement=0, log_line_prefix=... ; SELECT pg_reload_conf()
+    alt logging_collector was off
+        API-->>UI: needsRestart: true
+        Note over API,PG: logging_collector only takes effect after a full Postgres restart —<br/>the app never restarts it itself, just detects when a human has
+        loop until restart detected
+            UI->>API: GET /status
+            API->>PG: has pg_postmaster_start_time() changed?
+        end
+    end
+    API-->>UI: active, streaming started
+    loop every ~1s while active
+        UI->>API: GET /poll
+        API->>PG: pg_read_binary_file(current log file, since last offset)
+        API->>API: parse new complete lines, reconstruct multi-line statements, drop this connection's own queries
+        API-->>UI: new query entries
+    end
+    UI->>API: POST /stop
+    API->>PG: restore original log_min_duration_statement / log_line_prefix ; pg_reload_conf()
+```
+
+**Why this needs superuser**: reading the log file via SQL (`pg_read_binary_file`, `pg_ls_logdir`) and changing server-wide logging settings (`ALTER SYSTEM`) both require superuser privileges — there's no reading around this.
+
+**Why this matters if the target database is shared with another app**: `log_min_duration_statement = 0` logs *every* query on the whole server, not just the ones Sphurana's own connection runs. While streaming is active, anything the other app does against the same database gets logged too, adding I/O overhead and log volume for as long as the stream runs. Settings are restored automatically on Stop, and an inactivity watchdog auto-stops (and restores) after 10 minutes of no activity so a forgotten tab doesn't leave logging cranked up indefinitely. If the app crashes outright without stopping cleanly, run:
+
+```bash
+npm run cleanup
+```
+
+which connects with credentials you provide and force-resets the logging settings, independent of whether the app is even running. Note it resets to Postgres's stock defaults, not necessarily whatever custom values a deployment had before Sphurana touched them — only a clean `/stop` (not a killed process) restores the *actual* prior values.
+
+**Echo prevention**: with `log_min_duration_statement = 0`, Sphurana's *own* queries get logged too — the Activity Monitor's 2-second `pg_stat_activity` poll, connection checks, and the log-stream's own file reads. Left unfiltered, the query log fills with the tool watching itself.
+
+Two layers handle this, and the first is the one that matters:
+
+1. **Tagging** — every internal query is prefixed with the SQL comment `/* sphurana:internal */` (see [internalQueryTag.js](server/internalQueryTag.js)). Postgres logs comments verbatim as part of the statement text, so the poll filters on it. This works no matter *which* pooled connection issues the query.
+2. **PID matching** — the log stream's dedicated connection records its own backend PID at start and filters that too.
+
+PID matching alone is not enough, and this was a real bug: the Activity Monitor polls through the shared `primary` pool, which can hand out any of up to 5 different connections (each with its own PID), so its polling query never matched the single recorded PID and leaked into the feed. Any *new* internal query added anywhere in the backend must go through `tagInternal()`, or it will show up in users' query logs.
+
+Deliberately **not** tagged: `pg_terminate_backend` (the kill button). Killing a session is a real administrative action a human took, so it stays visible in the log as an audit trail rather than being hidden as housekeeping.
+
+**Extended query protocol**: not every client sends plain SQL text. GUI tools, JDBC, and most drivers' default parameterized-query path (including `pg` itself, e.g. `client.query("SELECT $1", [val])`) use the *extended* protocol, which Postgres logs as three separate records per query — `parse`, `bind`, `execute` — none of which contain a `statement:` line. The parser ([logLineParser.js](server/logLineParser.js)) recognizes `execute` specifically (it's the one that actually ran with real values bound in) and ignores `parse`/`bind` as protocol bookkeeping for the same query, to avoid triplicate entries. A `DETAIL: Parameters: ...` line immediately follows with the actual bound values — the parser folds that in as a second line on the entry rather than dropping it, since "SELECT $1" on its own tells you nothing about what actually ran.
+
+**Final flush on stop**: `/stop` does one last read of any unread bytes before restoring settings and releasing the connection, and returns those entries in its response. Without it, anything logged between the last 1-second poll and the Stop click would be lost from the display even though it's sitting in the log file.
+
+**A gotcha worth remembering**: `pg` returns Postgres `bigint` columns (like a file's byte size) as JavaScript *strings*, not numbers — to avoid silent precision loss on huge values. The poll offset tracking compares two such sizes to decide whether there's new data to read; comparing them as strings instead of numbers works by accident for a while (leading digits happen to agree) and then silently breaks forever the first time the byte count crosses a power-of-10 boundary (`"100294" <= "99110"` is `true` under string comparison, since `'1' < '9'`), because it never trips an error — it just quietly stops finding anything new. Any code touching a `bigint`-typed Postgres value must `Number(...)` it before comparing.
+
+## Script Generator (real schema browsing + DDL generation)
+
+```mermaid
+sequenceDiagram
+    participant UI as ScriptGenModule.jsx
+    participant API as /api/schema
+    participant Conn as schemaConnections.js
+    participant PG as Target Postgres
+
+    UI->>API: GET /db/databases
+    API->>PG: SELECT datname FROM pg_database
+    UI->>API: GET /schema/tree?db=<selected>
+    API->>Conn: getPoolForDatabase(sessionId, db)
+    Conn-->>API: pool (primary, or a cached/new one for that db)
+    API->>PG: information_schema.tables / .views, pg_proc+pg_namespace
+    API-->>UI: {schema: {tables, views, functions}}
+    UI->>UI: user checks objects, clicks Generate
+    UI->>API: POST /schema/ddl {db, objects}
+    loop each selected object
+        alt table or view
+            API->>PG: pg_dump --schema-only -t schema.table (subprocess)
+        else function
+            API->>PG: SELECT pg_get_functiondef(oid)
+        end
+    end
+    API-->>UI: concatenated SQL
+```
+
+**Why this needs its own connection-per-database layer, unlike Activity Monitor**: `pg_stat_activity` is instance-wide — one connection sees every database's sessions. Schema objects are not: Postgres has no cross-database queries, so browsing `postgres`'s tables while connected to `sphurana_test` requires an actual separate connection to `postgres`. [schemaConnections.js](server/schemaConnections.js)'s `getPoolForDatabase()` handles this: if the requested database matches the primary connection's own database, it reuses that pool directly; otherwise it opens (and caches, keyed `schema:<dbname>`) a small extra pool to the same host/user/password, just pointed at the other database. These extra pools are cheap (`max: 3`) and are torn down automatically whenever the primary connection changes or disconnects ([db.js](server/routes/db.js)'s `closeSchemaConnectionsIfPrimary`) — they're only ever meaningful alongside the primary connection they were derived from.
+
+**The object tree has two levels, schema → category**, not just a flat list per schema. `/schema/tree` groups everything into six fixed categories per schema — tables, views, functions, stored procedures, data types, indexes — and a category is only rendered if it actually has objects in it, so a schema with no procedures never shows an empty "Stored Procedures" row. The sidebar also has a live text filter: typing narrows every category to names containing the term (case-insensitive) and force-expands whatever still matches, across all schemas at once, which matters once a schema has hundreds of tables.
+
+**Why DDL generation branches by object type rather than using one universal method**:
+- **Tables/views** shell out to `pg_dump --schema-only -t "schema"."table"`. Reconstructing exact DDL (column types, defaults, sequences, constraints, indexes, in the right order) from `information_schema`/`pg_catalog` by hand is a well-known trap — it's easy to get something *close* but subtly wrong, and `pg_dump` already solves it correctly. [routes/schema.js](server/routes/schema.js) invokes it via `execFile` (never `exec`, args passed as an array — no shell, no injection surface), password via the `PGPASSWORD` env var rather than a CLI argument (a `-p mypassword`-style flag would be visible to any other user on the box via `ps aux`).
+- **Functions and stored procedures** both resolve through `pg_get_functiondef(oid)` — a single Postgres builtin that returns the complete `CREATE OR REPLACE FUNCTION/PROCEDURE ...` text directly (it's handled both prokinds identically since PG11), so no subprocess is needed for either.
+- **Indexes** read `pg_indexes.indexdef` directly — Postgres already stores the exact `CREATE INDEX ...` statement for every index, so this is a plain lookup, no reconstruction at all.
+- **Data types** (enums, domains, and standalone composite types created via `CREATE TYPE ... AS (...)`) have no single builtin equivalent to `pg_get_functiondef`, so [routes/schema.js](server/routes/schema.js) branches on `pg_type.typtype` in one query: enums rebuild `CREATE TYPE ... AS ENUM (...)` from `pg_enum`, domains rebuild `CREATE DOMAIN ... AS <base type> [NOT NULL] [DEFAULT ...]` from `pg_type`'s own columns, and composites rebuild `CREATE TYPE ... AS (...)` from `pg_attribute`. The type listing query itself has to filter out one trap: Postgres implicitly creates a composite type behind *every* table and view, so a naive `typtype = 'c'` filter would list every table twice, once as a table and once as a "type" — it only counts a composite type when its backing relation (`pg_class.relkind`) is `'c'` (a standalone type), not `'r'`/`'v'` (an actual table/view).
+
+**`stripPgDumpNoise()`**: raw `pg_dump` output includes header comments, `SET` statements, a `search_path` restore line meant for a full restore pipeline, and — on newer `pg_dump` versions — `\restrict`/`\unrestrict` psql meta-commands wrapping the whole dump. None of this is DDL a user would want in a one-object script, so it's filtered out.
+
+## Schema Diff (real cross-server comparison + migration script)
+
+```mermaid
+sequenceDiagram
+    participant UI as SchemaDiffModule.jsx
+    participant Conn as ConnCard.jsx (×2)
+    participant API as /api/diff
+    participant SrcPG as Source Postgres
+    participant TgtPG as Target Postgres
+
+    Conn->>API: POST /db/test (validate source creds)
+    Conn->>API: POST /db/test (validate target creds)
+    UI->>API: POST /diff/compare {source, target}
+    API->>SrcPG: open ad-hoc pool, fetch full schema
+    API->>TgtPG: open ad-hoc pool, fetch full schema
+    API->>API: diff tables column-by-column; diff everything<br/>else by definition text; sort into a safe migration order
+    API-->>UI: {diffs: [...], migrationSql}
+    API->>SrcPG: pool.end()
+    API->>TgtPG: pool.end()
+```
+
+**Why source and target are two completely separate, ad-hoc connections, unlike everything else in the app**: every other feature operates on *the* connection the session already opened via `/db/connect` (the `primary` pool, or a `schema:*` pool derived from it — same server, same credentials). Schema Diff exists specifically to compare **two arbitrary, possibly unrelated servers** — a laptop's local dev database against a client's staging server, for instance — so it can't reuse that machinery at all. [routes/schemaDiff.js](server/routes/schemaDiff.js) opens two brand-new `pg.Pool`s directly from whatever credentials [ConnCard.jsx](src/components/ConnCard.jsx) collected, uses them for exactly one comparison, and closes both in a `finally` block regardless of success or failure — nothing here is ever written to `connectionStore`. `ConnCard`'s "Connect" button itself just calls the already-existing `POST /db/test` (the same one-off credential check Manual Entry uses) to validate before handing the form data up to `SchemaDiffModule`; the password never leaves the browser except inside the `/db/test` and `/diff/compare` request bodies themselves.
+
+**How the actual diff is computed**: `fetchFullSchema()` runs one query per object category (tables+columns, views, functions/procedures, types, indexes) against each side — all from `pg_catalog` directly rather than `information_schema`, and all computing full definitions inline (`pg_get_viewdef`, `pg_get_functiondef`, the same enum/domain/composite `CASE` query Script Generator uses) so there's no N+1 lookup per object. Every object category is then keyed by `schema.name` and compared as a set: exists only in target → **added**; exists only in source → **removed**; exists in both → compare definitions and mark **modified** only if they actually differ.
+
+**Tables get a real column-level diff, not just a text comparison**: `diffTableColumns()` compares each column's type (`format_type`), nullability, and default individually and emits one `ALTER TABLE ... ALTER COLUMN` line per actual difference (only the columns that changed, not the whole table) — this is what caught, in testing, a dropped `DEFAULT nextval(...)` on a bigint `id` column that two otherwise-similar `accounts` tables disagreed on, alongside an added column and a relaxed `NOT NULL`. This column-level diff is what drives the migration script's `ALTER TABLE` statements. A brand-new table (only in target) instead gets a full `pg_dump`-generated `CREATE TABLE` for both the script and the display — the same reasoning as Script Generator: reconstructing constraints/sequences by hand from catalog tables is a trap `pg_dump` already solves correctly.
+
+**Everything else — views, functions, procedures, types, indexes — diffs by definition text**, using the exact same drop-then-create convention Script Generator applies when *you* mark something as changed: `DROP VIEW`/`DROP ROUTINE`/`DROP TYPE`/`DROP INDEX ... IF EXISTS` followed by the target's `CREATE`.
+
+**The migration `sql` and the on-screen diff `lines` are deliberately two different things, computed from two different sources**: the migration script always uses the lean, minimal statement for each change (an `ALTER TABLE` per changed column, a bare `DROP ... IF EXISTS`) — that's genuinely all that's needed to apply the change. But showing a user only a one-line `DROP FUNCTION ...` for a "removed" object, or only the changed columns for a "modified" table with no surrounding context, makes it hard to actually *see* what's being lost or changed. So the `lines` field used for display is built separately: for views/functions/procedures/types/indexes it's always the object's full definition (target's for added, source's for removed, both diffed via a small LCS line-diff (`diffLines()`) for modified); for tables specifically, [routes/schemaDiff.js](server/routes/schemaDiff.js)'s `dumpTableDDL()` runs `pg_dump` against *whichever side(s) the table exists on* — including both sides for a modified table — purely to build a full-context, constraint-and-all side-by-side view, with the lean `ALTER` statements still going into the actual script. If a `pg_dump` call fails (e.g. a permissions issue on one side), display quietly falls back to the column-only diff rather than failing the whole comparison.
+
+**The UI groups results into New/Modified/Deleted sections** (`SchemaDiffModule.jsx`) rather than one flat list, with objects inside each section kept in the same `DataType → Table → Index → View → Function → Stored Procedure` order the backend already sorts `diffs` into — no separate frontend sort needed, just a `filter()` per section. Selecting an object renders `buildSideBySide()`'s pairing of the unified diff into two columns: a run of consecutive removed lines immediately followed by a run of added lines gets matched up index-by-index onto the same rows (padding the shorter side with an empty, unnumbered cell) so a changed line and its replacement land side by side instead of just appearing one after the other — the same visual idea as SSDT/dbForge-style schema compare tools, built from the existing unified-diff data with no extra backend round trip.
+
+**Migration script ordering**: dependencies aren't tracked for real (no foreign-key/view-dependency graph), but a reasonable convention is applied — all **removals** happen first, in *reverse* dependency order (procedure → function → view → index → table → type, so nothing gets dropped while something still depends on it), then all **modifications**, then all **additions** in forward dependency order (type → table → index → view → function → procedure, so e.g. a new table's indexes are created after the table itself). This is the same category ordering Script Generator already uses for its own DDL output, just mirrored for the drop phase.
+
+**A genuine limitation worth knowing**: even though the side-by-side *display* for tables now uses full `pg_dump` DDL (so a constraint or FK difference is visible to the eye), the generated migration **script** for a modified table still only contains column-level `ALTER` statements — constraint/FK changes are visible but not yet auto-generated into runnable SQL. Extending this would mean diffing `pg_constraint` the same way columns are diffed now and emitting `ADD`/`DROP CONSTRAINT` statements; not done yet since it wasn't asked for.
