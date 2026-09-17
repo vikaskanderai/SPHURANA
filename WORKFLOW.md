@@ -23,6 +23,8 @@ The frontend never talks to Postgres directly — it can't; browsers can't open 
 
 Why the pool isn't just "in the session": `express-session` serializes session data (to memory/a store); a live `pg.Pool` object with open sockets can't be serialized. So it lives in a plain `Map` in `connectionStore.js`, addressed by session ID, alongside the (serializable) session cookie that identifies which entry belongs to which browser.
 
+**Infrastructure protecting this flow**: Login attempts are rate-limited per IP ([loginLockout.js](server/loginLockout.js)); the app refuses to start without required env vars ([requireEnv.js](server/requireEnv.js)); and stale/orphaned pools are periodically cleaned up ([connectionPoolWatchdog.js](server/connectionPoolWatchdog.js)). See [Infrastructure modules](#infrastructure-modules-stability-and-security) below for details.
+
 ## Activity Monitor data flow
 
 ```mermaid
@@ -110,7 +112,11 @@ sequenceDiagram
 
 **Why this needs superuser**: reading the log file via SQL (`pg_read_binary_file`, `pg_ls_logdir`) and changing server-wide logging settings (`ALTER SYSTEM`) both require superuser privileges — there's no reading around this.
 
-**Why this matters if the target database is shared with another app**: `log_min_duration_statement = 0` logs *every* query on the whole server, not just the ones Sphurana's own connection runs. While streaming is active, anything the other app does against the same database gets logged too, adding I/O overhead and log volume for as long as the stream runs. Settings are restored automatically on Stop, and an inactivity watchdog auto-stops (and restores) after 10 minutes of no activity so a forgotten tab doesn't leave logging cranked up indefinitely. If the app crashes outright without stopping cleanly, run:
+**Why this matters if the target database is shared with another app**: `log_min_duration_statement = 0` logs *every* query on the whole server, not just the ones Sphurana's own connection runs. While streaming is active, anything the other app does against the same database gets logged too, adding I/O overhead and log volume for as long as the stream runs. Settings are restored automatically on Stop, and an inactivity watchdog auto-stops (and restores) after 10 minutes of no activity so a forgotten tab doesn't leave logging cranked up indefinitely.
+
+**Multi-session coordination**: If two Sphurana sessions connect to the *same* Postgres server and both activate query log streaming, the instance-wide `log_min_duration_statement` setting is shared — the naive approach (each session records its own "original" value and restores it on stop) breaks if one session stops before the other. [logStreamTargets.js](server/logStreamTargets.js) tracks which sessions own each target server and only restores the original settings when the *last* session releases it. See [logStreamTargets.js](#logstreamtargetsjs--multi-session-logging-coordination) in Infrastructure modules below.
+
+If the app crashes outright without stopping cleanly, run:
 
 ```bash
 npm run cleanup
@@ -211,3 +217,65 @@ sequenceDiagram
 **Migration script ordering**: dependencies aren't tracked for real (no foreign-key/view-dependency graph), but a reasonable convention is applied — all **removals** happen first, in *reverse* dependency order (procedure → function → view → index → table → type, so nothing gets dropped while something still depends on it), then all **modifications**, then all **additions** in forward dependency order (type → table → index → view → function → procedure, so e.g. a new table's indexes are created after the table itself). This is the same category ordering Script Generator already uses for its own DDL output, just mirrored for the drop phase.
 
 **A genuine limitation worth knowing**: even though the side-by-side *display* for tables now uses full `pg_dump` DDL (so a constraint or FK difference is visible to the eye), the generated migration **script** for a modified table still only contains column-level `ALTER` statements — constraint/FK changes are visible but not yet auto-generated into runnable SQL. Extending this would mean diffing `pg_constraint` the same way columns are diffed now and emitting `ADD`/`DROP CONSTRAINT` statements; not done yet since it wasn't asked for.
+
+## Infrastructure modules (stability and security)
+
+Five small, purpose-built modules handle critical cross-cutting concerns — none of them implement user-facing features, but all of them are essential to reliable, safe operation. They have no external dependencies (by design) and are extensively unit-tested.
+
+### `requireEnv.js` — Startup validation
+
+At startup (called from `server/index.js`), validates that three required environment variables are present: `SESSION_SECRET`, `SPHURANA_USER`, and `SPHURANA_PASSWORD`. If any are missing, the process refuses to start with a loud error message naming what's missing.
+
+**Why this matters:** an incomplete `.env` used to silently fall back to defaults (empty `SESSION_SECRET`, `undefined` user/password), which meant login would mysteriously fail or — worse — the app would run on a weak shared secret for months before anyone noticed. Failing at *startup* means a broken configuration is discovered immediately.
+
+### `loginLockout.js` — Brute-force protection
+
+A simple, in-memory tracker of failed login attempts per client IP. After 5 failed attempts within a 5-minute window, that IP is locked out for another 5 minutes. There is only one real account (the `SPHURANA_USER` from `.env`), so per-IP tracking is sufficient — per-username tracking would add nothing.
+
+**Implementation**: A `Map` keyed by client IP stores each IP's failure history. When a login attempt fails, the code records the timestamp; when the same IP attempts again, it checks whether any failures are still within the time window, counts them, and either resets the clock or rejects the attempt if over threshold. A periodic sweep (runs every 5 minutes) cleans up stale entries whose lockout window has fully expired, preventing the Map from growing unbounded on a long-running process or one hit by many transient IPs.
+
+**What it doesn't protect against**: this is not a distributed rate-limit across multiple attacker IPs, and it's not hardened against IP spoofing (a proxy can forge X-Forwarded-For headers). For hostile networks, deploy behind a reverse proxy or WAF layer. This is per-process, per-machine — if you scale Sphurana across multiple nodes, each one tracks lockouts independently.
+
+### `connectionPoolWatchdog.js` — Session cleanup
+
+Every 5 minutes, sweeps through all sessions in the session store (managed by `express-session`). For each session that no longer exists in the session store but still has a live `pg.Pool` in `connectionStore`, closes the pool and cleans up the stale entry.
+
+**Why this is necessary**: when a session expires or is deleted (e.g. a browser tab is closed, a user logs out), the session cookie is removed from the session store, but the live `pg.Pool` stored separately in `connectionStore` persists unless something explicitly cleans it up. Without this watchdog, a long-running process could accumulate orphaned pools over time — each one holding open connections to Postgres, even though no one is using them anymore. This wastes memory and server resources.
+
+**How it works**: `sweepOnce()` queries the session store's internal state, gets the list of valid session IDs, compares it against the IDs currently tracked in `connectionStore.js`'s in-memory Map, and closes any pools whose session has disappeared. The cleanup is `await`ed, so a caller awaiting the sweep knows cleanup actually finished, not just "started" — errors in one session's cleanup can't silently vanish.
+
+### `logStreamTargets.js` — Multi-session logging coordination
+
+When the Query Log stream is active, it changes instance-wide Postgres settings: `log_min_duration_statement`, `log_line_prefix`, and `logging_collector` (the latter only effective after a full restart, but detected/tracked nonetheless). These are *not* per-connection or per-session settings — any connection to the server sees them.
+
+If two Sphurana sessions are connected to the same Postgres server and both activate the query log stream, naively running `ALTER SYSTEM SET` twice and then `pg_reload_conf()` twice doesn't fail, but whichever session calls `/stop` first will restore `log_min_duration_statement` to its original (off) state *even while the other session is still streaming and relying on it being on* — silently breaking that other session's stream.
+
+**The fix**: `logStreamTargets` tracks which sessions currently own each target server (identified by Postgres's `system_identifier` rather than host:port, so it's stable across replica failovers or DNS changes). When a session activates logging on a server for the first time, it records the original settings. Subsequent sessions using the same server increment a "session count" for that target instead of recording their own baseline. Only when the last session releases that target (calls `/stop`) are the original settings restored.
+
+**Implementation**: keyed by `system_identifier` (from `pg_control_system()`, a value fixed at `initdb` time and unchanged across restarts), each entry tracks:
+- `originalSettings` — the baseline before Sphurana touched anything
+- `sessionIds` — the set of sessions currently streaming against this target
+
+When a session stops or is cleaned up by the watchdog, it's removed from `sessionIds`. If the set becomes empty, the original settings are restored and the entry itself is deleted.
+
+### `pgIdent.js` — Safe SQL identifier quoting
+
+Exports two functions:
+- `quoteIdent(name)` — wraps a single identifier in double quotes, doubling any embedded quotes (Postgres's own rule)
+- `qualifiedName(schema, name)` — returns `schema.name` with both parts quoted
+
+**Why this is needed**: when generating DDL (script exports, schema diffs, migrations), an object name that legitimately contains a quote character (rare but legal in Postgres) would otherwise produce broken SQL. For example:
+
+```sql
+DROP TABLE my"table;  -- syntax error, unmatched quote
+```
+
+Quoted properly:
+
+```sql
+DROP TABLE "my""table";  -- correct
+```
+
+**Is this closing an injection hole?** No — the schema and object names come from prior parameterized `SELECT` queries against the catalog. By the time `pgIdent` runs, the name has already been validated to exist in the database. This is defensive programming to ensure legitimate names are rendered correctly, not a security boundary.
+
+**Used in**: Schema Diff when generating migration scripts (`routes/schemaDiff.js`), Script Generator when using `pg_dump`'s `-t` option, and Activity Monitor's kill button (`pg_terminate_backend` takes an `int` PID, not a name, but the principle of quoting names appears elsewhere).

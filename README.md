@@ -16,13 +16,14 @@ npm install
 cp .env.example .env   # then fill in real values
 ```
 
-`.env` fields:
+`.env` fields (all three are **required** — the app will refuse to start without them):
 
 | Variable | Purpose |
 |---|---|
-| `SPHURANA_USER` / `SPHURANA_PASSWORD` | Login credentials for the Sphurana console itself (not a Postgres connection) |
-| `SESSION_SECRET` | Signs the session cookie |
-| `API_PORT` | Backend port (default 4000) |
+| `SPHURANA_USER` | Username to log into the Sphurana console itself (not a Postgres connection) |
+| `SPHURANA_PASSWORD` | Password for the above account |
+| `SESSION_SECRET` | A long, random string used to cryptographically sign the session cookie. Should be at least 32 bytes of high-entropy data. **Critical:** change this for each deployment; reusing it across deployments compromises session security. |
+| `API_PORT` | Backend port (optional, default 4000) |
 
 `.env` is git-ignored — it's per-machine, never committed.
 
@@ -43,6 +44,10 @@ npm run dev:api   # backend only
 
 Open `http://localhost:5173`.
 
+### ⚠️ This binds to your whole network, not just this machine
+
+Sphurana is built to scan and connect to Postgres servers elsewhere on the LAN, so the dev server binds to every network interface (`host: true` in `vite.config.js`), not just `localhost`. That means anyone else on the same network — not just you — can reach the app and its login page at your machine's LAN IP. Run it only on a trusted network, behind a firewall/VPN, not on open or shared networks.
+
 ### ⚠️ Debugging the backend
 
 Never run `npm run dev` (or `dev:api`) at the same time as an IDE debug session for the backend — both will try to bind port 4000, and whichever wins silently swallows all your traffic, making breakpoints look "broken" when they're actually just never receiving requests. Use `npm run dev:web` for the frontend and start the backend exclusively through your IDE's debugger (see `.vscode/launch.json`, config "Debug Sphurana API").
@@ -57,6 +62,11 @@ src/                     React frontend
 server/                  Express backend
   routes/                auth.js, db.js, activity.js, ...
   connectionStore.js     Per-session live pg.Pool objects (can't live in the session store itself)
+  requireEnv.js          Startup validation: ensures required env vars (.env) are present
+  loginLockout.js        Brute-force protection for login attempts (per-IP tracking)
+  connectionPoolWatchdog.js   Periodic cleanup of stale/orphaned session pools
+  logStreamTargets.js    Multi-session coordination for query log streaming
+  pgIdent.js             Safe SQL identifier quoting and schema.name construction
 .vscode/launch.json      IDE debug config for the backend
 ```
 
