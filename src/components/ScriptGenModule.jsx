@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronRight, ChevronDown, Square, CheckSquare, Copy, Download, Loader2, PlayCircle, Search } from "lucide-react";
+import { ChevronRight, ChevronDown, Square, CheckSquare, Copy, Download, Loader2, PlayCircle, Search, AlertTriangle } from "lucide-react";
 import { api } from "../lib/api";
 import { btnCls, btnPrimaryCls, labelCls } from "../lib/ui";
 
@@ -29,6 +29,7 @@ export function ScriptGenModule() {
   const [expandedCategories, setExpandedCategories] = useState({});
   const [checked, setChecked] = useState({}); // key -> { schema, name, type }
   const [sql, setSql] = useState("");
+  const [destructive, setDestructive] = useState([]);
   const [generating, setGenerating] = useState(false);
   const [genError, setGenError] = useState("");
   const [copied, setCopied] = useState(false);
@@ -46,7 +47,7 @@ export function ScriptGenModule() {
   useEffect(() => {
     if (!selectedDb) return;
     let cancelled = false;
-    setLoadingTree(true); setTreeError(""); setChecked({}); setSql(""); setGenError(""); setSearch("");
+    setLoadingTree(true); setTreeError(""); setChecked({}); setSql(""); setDestructive([]); setGenError(""); setSearch("");
     api.get(`/schema/tree?db=${encodeURIComponent(selectedDb)}`)
       .then(res => {
         if (cancelled) return;
@@ -123,10 +124,11 @@ export function ScriptGenModule() {
   const selectedObjects = Object.values(checked);
 
   const generate = async () => {
-    setGenerating(true); setGenError(""); setSql("");
+    setGenerating(true); setGenError(""); setSql(""); setDestructive([]);
     try {
       const res = await api.post("/schema/ddl", { db: selectedDb, objects: selectedObjects });
       setSql(res.sql);
+      setDestructive(res.destructive || []);
     } catch (e) { setGenError(e.message); }
     finally { setGenerating(false); }
   };
@@ -259,7 +261,22 @@ export function ScriptGenModule() {
           </div>
         </div>
         <div className="flex-1 overflow-auto p-5 font-mono text-sm leading-6 whitespace-pre-wrap">
-          {genError && <div className="text-rose-400 mb-3">{genError}</div>}
+          {genError && <div className="text-rose-400 mb-3 font-sans">{genError}</div>}
+          {destructive.length > 0 && (
+            <div className="flex items-start gap-2.5 bg-amber-500/10 border border-amber-500/40 text-amber-300 text-sm rounded-md px-3.5 py-3 mb-3 font-sans whitespace-normal">
+              <AlertTriangle size={16} className="flex-shrink-0 mt-0.5" />
+              <div>
+                <div className="font-medium">
+                  {destructive.length} object{destructive.length === 1 ? "" : "s"} will be dropped and recreated on every run
+                </div>
+                <div className="text-amber-300/80 mt-0.5">
+                  Unlike tables and indexes, Postgres has no <code className="font-mono">IF NOT EXISTS</code> form for{" "}
+                  {[...new Set(destructive.map(d => `${d.type}s`))].join(", ")} — re-running this script DROPs{" "}
+                  {destructive.map(d => `${d.schema}.${d.name}`).join(", ")} (losing any GRANTs) before recreating {destructive.length === 1 ? "it" : "them"}.
+                </div>
+              </div>
+            </div>
+          )}
           {!sql && !genError && <div className="text-slate-500">Select one or more objects on the left, then click Generate.</div>}
           {sql}
         </div>

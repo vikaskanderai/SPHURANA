@@ -1,10 +1,12 @@
 import { Router } from "express";
 import pkg from "pg";
-import { getConnection, getConnections, setConnection, closeConnection } from "../connectionStore.js";
-import { sslOptionFor } from "../pgSsl.js";
+import { getConnection, getConnections, setConnection, closeConnection, ConnectionLimitError } from "../connectionStore.js";
+import { connectWithSslMode } from "../pgSsl.js";
 import { getLogStream } from "../logStreamStore.js";
 import { stopInternal } from "./logStream.js";
-import { tagInternal } from "../internalQueryTag.js";
+import { tagInternal, SPHURANA_APPLICATION_NAME } from "../internalQueryTag.js";
+import { assertValidConnectionParams, InvalidConnectionParamsError } from "../validateConnectionParams.js";
+import { guardPoolErrors, guardClientErrors } from "../pgErrorGuard.js";
 
 const { Client, Pool } = pkg;
 
@@ -31,48 +33,83 @@ async function closeSchemaConnectionsIfPrimary(sessionId, name) {
 }
 
 function poolConfig(body) {
-  const { host, port, database, user, password, ssl } = body || {};
+  const { host, port, database, user, password } = body || {};
   return {
     host,
     port: Number(port) || 5432,
     database,
     user,
     password,
-    ssl: sslOptionFor(ssl),
     connectionTimeoutMillis: 5000,
+    application_name: SPHURANA_APPLICATION_NAME,
   };
 }
 
 dbRouter.post("/test", async (req, res) => {
-  const client = new Client(poolConfig(req.body));
   try {
-    await client.connect();
-    await client.query(tagInternal("SELECT 1"));
+    assertValidConnectionParams(req.body);
+  } catch (err) {
+    if (err instanceof InvalidConnectionParamsError) return res.status(400).json({ ok: false, error: err.message });
+    throw err;
+  }
+  try {
+    await connectWithSslMode(req.body?.ssl, async (ssl) => {
+      const client = guardClientErrors(new Client({ ...poolConfig(req.body), ssl }), "db/test");
+      try {
+        await client.connect();
+        await client.query(tagInternal("SELECT 1"));
+      } finally {
+        await client.end().catch(() => {});
+      }
+    });
     res.json({ ok: true });
   } catch (err) {
     res.status(400).json({ ok: false, error: err.message });
-  } finally {
-    await client.end().catch(() => {});
   }
 });
 
 dbRouter.post("/connect", async (req, res) => {
+  try {
+    assertValidConnectionParams(req.body);
+  } catch (err) {
+    if (err instanceof InvalidConnectionParamsError) return res.status(400).json({ ok: false, error: err.message });
+    throw err;
+  }
   const name = req.body?.name || "primary";
   const config = poolConfig(req.body);
-  const pool = new Pool({ ...config, max: 5 });
+  let pool;
   try {
-    await pool.query(tagInternal("SELECT 1"));
+    pool = await connectWithSslMode(req.body?.ssl, async (ssl) => {
+      const p = guardPoolErrors(new Pool({ ...config, ssl, max: 5 }), `db/connect:${name}`);
+      try {
+        await p.query(tagInternal("SELECT 1"));
+        return p;
+      } catch (err) {
+        await p.end().catch(() => {});
+        throw err;
+      }
+    });
   } catch (err) {
-    await pool.end().catch(() => {});
     return res.status(400).json({ ok: false, error: err.message });
   }
   await stopLogStreamIfUsingConnection(req.sessionID, name);
   await closeSchemaConnectionsIfPrimary(req.sessionID, name);
   await closeConnection(req.sessionID, name);
-  setConnection(req.sessionID, name, {
-    pool,
-    meta: { name, host: config.host, port: config.port, database: config.database, user: config.user },
-  });
+  try {
+    setConnection(req.sessionID, name, {
+      pool,
+      meta: { name, host: config.host, port: config.port, database: config.database, user: config.user },
+    });
+  } catch (err) {
+    if (err instanceof ConnectionLimitError) {
+      // The pool was already opened and validated — without ending it here
+      // it would be a real, live orphaned connection to Postgres that
+      // nothing in this app ever holds a reference to again.
+      await pool.end().catch(() => {});
+      return res.status(429).json({ ok: false, error: err.message });
+    }
+    throw err;
+  }
   res.json({ ok: true, meta: { name, host: config.host, port: config.port, database: config.database, user: config.user } });
 });
 

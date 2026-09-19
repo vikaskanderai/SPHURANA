@@ -24,6 +24,8 @@ cp .env.example .env   # then fill in real values
 | `SPHURANA_PASSWORD` | Password for the above account |
 | `SESSION_SECRET` | A long, random string used to cryptographically sign the session cookie. Should be at least 32 bytes of high-entropy data. **Critical:** change this for each deployment; reusing it across deployments compromises session security. |
 | `API_PORT` | Backend port (optional, default 4000) |
+| `SPHURANA_MAX_BACKENDS` | Total Postgres backends held open across all sessions at once (optional, default 40). Counted in backends rather than pools, since one pool holds several. Keep it comfortably under the target server's `max_connections` so other clients still fit. |
+| `SPHURANA_MAX_SESSIONS` | How many browsers may be logged in simultaneously (optional, default 10). Logging in past this evicts the stalest session rather than refusing the new login. |
 
 `.env` is git-ignored — it's per-machine, never committed.
 
@@ -63,10 +65,13 @@ server/                  Express backend
   routes/                auth.js, db.js, activity.js, ...
   connectionStore.js     Per-session live pg.Pool objects (can't live in the session store itself)
   requireEnv.js          Startup validation: ensures required env vars (.env) are present
-  loginLockout.js        Brute-force protection for login attempts (per-IP tracking)
+  loginLockout.js        Brute-force protection: queues login attempts per IP (never refuses valid credentials)
+  activeSessions.js      Caps concurrent logged-in sessions, evicting the stalest
   connectionPoolWatchdog.js   Periodic cleanup of stale/orphaned session pools
   logStreamTargets.js    Multi-session coordination for query log streaming
   pgIdent.js             Safe SQL identifier quoting and schema.name construction
+  validateConnectionParams.js  Rejects malformed connection input before it can reach pg (crash guard)
+  pgErrorGuard.js        Attaches 'error' listeners to every pg pool/client (crash guard)
 .vscode/launch.json      IDE debug config for the backend
 ```
 

@@ -1,14 +1,15 @@
 import { useState } from "react";
-import { CheckCircle2, Unlink, Link2, Loader2, AlertCircle } from "lucide-react";
+import { CheckCircle2, Unlink, Link2, Loader2, AlertCircle, Eye, EyeOff } from "lucide-react";
 import { btnCls, btnPrimaryCls } from "../lib/ui";
 import { api } from "../lib/api";
 
 const smallInputCls = "w-full bg-slate-900 border border-slate-700 text-slate-100 px-2 py-1.5 rounded text-sm outline-none focus:border-teal-500";
 
 export function ConnCard({ label, conn, onConnect, onDisconnect }) {
-  const [form, setForm] = useState({ host: "", port: "5432", database: "", user: "", password: "" });
+  const [form, setForm] = useState({ host: "", port: "5432", database: "", user: "", password: "", ssl: "prefer" });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [showPwd, setShowPwd] = useState(false);
   const set = (k) => (e) => setForm(f => ({ ...f, [k]: e.target.value }));
 
   const connect = async () => {
@@ -55,8 +56,25 @@ export function ConnCard({ label, conn, onConnect, onDisconnect }) {
         <div className="flex-[2]"><label className="text-xs text-slate-500 block mb-1">Database</label><input className={smallInputCls} placeholder="billing" value={form.database} onChange={set("database")} /></div>
       </div>
       <div className="flex gap-2 mb-3">
-        <div className="flex-1"><label className="text-xs text-slate-500 block mb-1">Username</label><input className={smallInputCls} placeholder="postgres" value={form.user} onChange={set("user")} /></div>
-        <div className="flex-1"><label className="text-xs text-slate-500 block mb-1">Password</label><input type="password" className={smallInputCls} value={form.password} onChange={set("password")} /></div>
+        <div className="flex-1"><label className="text-xs text-slate-500 block mb-1">Username</label><input className={smallInputCls} placeholder="postgres" value={form.user} autoComplete="username" onChange={set("user")} /></div>
+        <div className="flex-1">
+          <label className="text-xs text-slate-500 block mb-1">Password</label>
+          <div className="relative">
+            <input type={showPwd ? "text" : "password"} className={`${smallInputCls} pr-8`} value={form.password} autoComplete="current-password" onChange={set("password")} />
+            <button type="button" className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300" onClick={() => setShowPwd(s => !s)} tabIndex={-1}>
+              {showPwd ? <EyeOff size={13} /> : <Eye size={13} />}
+            </button>
+          </div>
+        </div>
+      </div>
+      <div className="mb-3">
+        <label className="text-xs text-slate-500 block mb-1">SSL mode</label>
+        <select className={smallInputCls} value={form.ssl} onChange={set("ssl")}>
+          <option value="disable">Disable — no encryption</option>
+          <option value="prefer">Prefer — encrypt if the server supports it</option>
+          <option value="require">Require — encrypted, certificate not verified</option>
+          <option value="verify-full">Verify full — encrypted, certificate &amp; hostname verified</option>
+        </select>
       </div>
       {error && <div className="flex items-start gap-1.5 text-rose-400 text-xs mb-3"><AlertCircle size={13} className="flex-shrink-0 mt-0.5" />{error}</div>}
       <button className={`${btnPrimaryCls} w-full justify-center`} onClick={connect} disabled={busy}>

@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
-import { Activity, FileCode2, GitCompare, LogOut } from "lucide-react";
+import { Activity, FileCode2, GitCompare, LogOut, Loader2 } from "lucide-react";
 import { LoginScreen } from "./components/LoginScreen";
 import { ConnectScreen } from "./components/ConnectScreen";
 import { ActivityModule } from "./components/ActivityModule";
 import { ScriptGenModule } from "./components/ScriptGenModule";
 import { SchemaDiffModule } from "./components/SchemaDiffModule";
+import { Brand } from "./components/Brand";
 import { api } from "./lib/api";
 
 const VALID_TABS = new Set(["activity", "scriptgen", "diff"]);
@@ -60,7 +61,12 @@ export default function App() {
   };
 
   if (checkingSession) {
-    return <div className="h-screen bg-slate-950" />;
+    return (
+      <div className="h-screen bg-slate-950 flex flex-col items-center justify-center">
+        <Brand />
+        <Loader2 size={20} className="text-teal-400 animate-spin -mt-4" />
+      </div>
+    );
   }
 
   if (stage === "login") {
@@ -104,7 +110,7 @@ export default function App() {
           ))}
         </div>
         <div className="mt-auto px-4 py-3 border-t border-slate-700 flex items-center justify-between">
-          <span className="text-slate-600 text-xs">v0.4 — UI draft</span>
+          <span className="text-slate-600 text-xs">v0.4 — pre-release</span>
           <button className="text-slate-500 hover:text-rose-400 flex items-center gap-1 text-xs" onClick={signOut}>
             <LogOut size={13} />Sign out
           </button>

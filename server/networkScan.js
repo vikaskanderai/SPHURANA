@@ -2,6 +2,7 @@ import net from "node:net";
 import dns from "node:dns";
 import os from "node:os";
 import pkg from "pg";
+import { guardClientErrors } from "./pgErrorGuard.js";
 
 const { Client } = pkg;
 
@@ -90,7 +91,15 @@ function probeTcpPort(host, port, timeoutMs) {
  * times out, or fails at the TCP/TLS layer with no such reply.
  */
 async function verifyPostgres(host, port) {
-  const client = new Client({
+  // Guarded like every other pg client/pool in the codebase. This one probes
+  // arbitrary LAN hosts that owe us nothing — firewalls, IDS appliances and
+  // printers all routinely accept a connection and then reset it — and the
+  // race below can abandon this client while it's still live, leaving windows
+  // where no promise is pending to absorb a socket error. A pg Client has
+  // zero 'error' listeners of its own, so an error arriving in one of those
+  // windows is an uncaught exception that takes the whole process down, not
+  // a failed probe.
+  const client = guardClientErrors(new Client({
     host, port,
     user: "sphurana_probe_nonexistent_role",
     // Must be non-empty: pg's SASL/SCRAM client rejects an empty-string
@@ -99,7 +108,7 @@ async function verifyPostgres(host, port) {
     password: "sphurana_probe_bogus_password",
     database: "postgres",
     connectionTimeoutMillis: PG_VERIFY_TIMEOUT_MS,
-  });
+  }), `scan ${host}:${port}`);
   const verify = (async () => {
     try {
       await client.connect();
@@ -163,6 +172,29 @@ async function scanLoopback(port) {
  * pair, then a Postgres-handshake verification only on the (typically tiny)
  * set that had a port open, plus a best-effort reverse DNS lookup for a name.
  */
+/**
+ * A Postgres reachable via our own LAN IP is the same physical server as
+ * the loopback hit on the same port — showing both is confusing duplication,
+ * not two databases. Keep the LAN one (it additionally proves the server is
+ * reachable from *other* machines, which loopback alone doesn't) and drop
+ * the redundant loopback entry. If there's no LAN hit (Postgres bound to
+ * localhost only), the loopback entry is the only way in and stays.
+ *
+ * Pulled out of scanForPostgres as its own function (taking `ownAddresses`
+ * as a plain Set rather than calling getOwnIPv4Addresses() itself) so this
+ * merge logic can be exercised with made-up hit lists and IP sets in a unit
+ * test, without needing a real multi-interface network to produce them.
+ */
+export function dedupeSelfHits(results, ownAddresses) {
+  const selfPorts = new Set(results.filter(r => ownAddresses.has(r.host)).map(r => r.port));
+  return results
+    .filter(r => !(r.host === "127.0.0.1" && selfPorts.has(r.port)))
+    .map(r => ownAddresses.has(r.host)
+      ? { ...r, hostname: r.hostname ? `${r.hostname} (this machine)` : "this machine" }
+      : r
+    );
+}
+
 export async function scanForPostgres(ports = DEFAULT_PORTS) {
   const portList = Array.isArray(ports) ? ports : [ports];
   const targets = getScanTargets();
@@ -194,20 +226,7 @@ export async function scanForPostgres(ports = DEFAULT_PORTS) {
     }
   }
 
-  // A Postgres reachable via our own LAN IP is the same physical server as
-  // the loopback hit on the same port — showing both is confusing duplication,
-  // not two databases. Keep the LAN one (it additionally proves the server is
-  // reachable from *other* machines, which loopback alone doesn't) and drop
-  // the redundant loopback entry. If there's no LAN hit (Postgres bound to
-  // localhost only), the loopback entry is the only way in and stays.
-  const ownAddresses = getOwnIPv4Addresses();
-  const selfPorts = new Set(results.filter(r => ownAddresses.has(r.host)).map(r => r.port));
-  const servers = results
-    .filter(r => !(r.host === "127.0.0.1" && selfPorts.has(r.port)))
-    .map(r => ownAddresses.has(r.host)
-      ? { ...r, hostname: r.hostname ? `${r.hostname} (this machine)` : "this machine" }
-      : r
-    );
+  const servers = dedupeSelfHits(results, getOwnIPv4Addresses());
 
   return { subnets: targets.map(t => t.cidr), ports: portList, servers };
 }

@@ -39,6 +39,14 @@ export function parseLogChunk(text, leftover) {
       // record, so bound parameter values show up instead of being dropped.
       if (level === "DETAIL" && current && Number(pid) === current.pid) {
         current.message += "\n" + message;
+      } else if (level === "STATEMENT" && current && current.level === "ERROR" && Number(pid) === current.pid) {
+        // A failing query never gets the usual "LOG: duration: ... statement:
+        // ..." line — Postgres logs it as a separate ERROR record (the
+        // message) immediately followed by a STATEMENT record (the actual
+        // SQL that failed), same pid. Pair them into one record rather than
+        // dropping both, carrying the error text forward so it survives to
+        // finalize() below.
+        current = { timestamp, pid: Number(pid), user, db, level: "STATEMENT", message, errorMessage: current.message };
       } else {
         if (current) entries.push(finalize(current));
         current = { timestamp, pid: Number(pid), user, db, level, message };
@@ -54,6 +62,20 @@ export function parseLogChunk(text, leftover) {
 }
 
 function finalize(record) {
+  // The pid a DBA most wants to see is often the one that failed — a query
+  // erroring produces no "LOG: duration:" line at all, so this is the only
+  // path that ever surfaces it, using the error text captured above.
+  if (record.level === "STATEMENT" && record.errorMessage) {
+    return {
+      timestamp: record.timestamp,
+      pid: record.pid,
+      user: record.user,
+      db: record.db,
+      durationMs: null,
+      sql: record.message,
+      error: record.errorMessage,
+    };
+  }
   if (record.level !== "LOG") return null;
   const durMatch = record.message.match(DURATION_STATEMENT_RE);
   if (durMatch) {

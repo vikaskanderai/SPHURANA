@@ -4,10 +4,19 @@ import { promisify } from "node:util";
 import { getConnection } from "../connectionStore.js";
 import { getPoolForDatabase } from "../schemaConnections.js";
 import { tagInternal } from "../internalQueryTag.js";
+import { quoteIdent, qualifiedName } from "../pgIdent.js";
+import { InvalidConnectionParamsError } from "../validateConnectionParams.js";
 
 const execFileAsync = promisify(execFile);
 
 export const schemaRouter = Router();
+
+// A malformed `db` is the caller's mistake, not a server fault — report it as
+// one. getPoolForDatabase() rejects it before it can reach pg (where it would
+// crash the process rather than fail the request).
+function statusForError(err) {
+  return err instanceof InvalidConnectionParamsError ? 400 : 500;
+}
 
 function requireConnection(req, res, next) {
   const conn = getConnection(req.sessionID, "primary");
@@ -76,7 +85,7 @@ schemaRouter.get("/tree", requireConnection, async (req, res) => {
 
     res.json({ schema: tree });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(statusForError(err)).json({ error: err.message });
   }
 });
 
@@ -84,12 +93,22 @@ schemaRouter.get("/tree", requireConnection, async (req, res) => {
 // search_path setup, and (on newer pg_dump versions) \restrict/\unrestrict
 // psql meta-commands wrapping the dump — all noise for a "generate a script
 // for this object" feature. Keep only the actual DDL.
-function stripPgDumpNoise(text) {
+//
+// Matched case-insensitively: pg_dump has always emitted "SET " in
+// uppercase, but relying on that exact casing forever is exactly the kind of
+// assumption that breaks silently the moment it stops holding (a future pg
+// version, a wrapper tool, a locale quirk) — a stray "SET ..." line
+// surviving here shows up as a visible, confusing line in the generated
+// script rather than a hard failure, so there's no cost to matching it more
+// permissively.
+const SET_STATEMENT_RE = /^SET\s/i;
+
+export function stripPgDumpNoise(text) {
   return text
     .split("\n")
     .filter(line => {
       const t = line.trim();
-      return t !== "" && !t.startsWith("--") && !t.startsWith("SET ") && !t.startsWith("SELECT pg_catalog.set_config")
+      return t !== "" && !t.startsWith("--") && !SET_STATEMENT_RE.test(t) && !/^SELECT\s+pg_catalog\.set_config/i.test(t)
         && !t.startsWith("\\restrict") && !t.startsWith("\\unrestrict");
     })
     .join("\n")
@@ -101,7 +120,15 @@ function stripPgDumpNoise(text) {
 // views/functions/procedures (which may depend on any of the above).
 // Index wasn't called out explicitly in the requested ordering — it's placed
 // right after Table since an index can't be created before its table exists.
-const TYPE_ORDER = { type: 0, table: 1, index: 2, view: 3, function: 4, procedure: 5 };
+export const TYPE_ORDER = { type: 0, table: 1, index: 2, view: 3, function: 4, procedure: 5 };
+
+// Tables and indexes generate as CREATE ... IF NOT EXISTS, so re-running the
+// script is a no-op if the object already exists. Views, functions,
+// procedures, and types have no such safe form in Postgres DDL — they
+// generate as DROP IF EXISTS + CREATE, so re-running the script drops and
+// recreates them (losing any GRANTs) even when nothing changed.
+const destructiveWarning = (type) =>
+  `-- ⚠ DESTRUCTIVE: re-running this DROPs the existing ${type} (losing any GRANTs on it) before recreating it — unlike tables/indexes, ${type}s have no "IF NOT EXISTS" form in Postgres.`;
 
 schemaRouter.post("/ddl", requireConnection, async (req, res) => {
   const { db, objects } = req.body || {};
@@ -113,6 +140,7 @@ schemaRouter.post("/ddl", requireConnection, async (req, res) => {
     const pool = await getPoolForDatabase(req.sessionID, dbName);
     const { host, port, user, password } = pool.options;
     const parts = [];
+    const destructive = [];
     const orderedObjects = [...objects].sort((a, b) => (TYPE_ORDER[a.type] ?? 99) - (TYPE_ORDER[b.type] ?? 99));
 
     for (const obj of orderedObjects) {
@@ -135,7 +163,10 @@ schemaRouter.post("/ddl", requireConnection, async (req, res) => {
         );
         // DROP ROUTINE (PG11+) covers both functions and procedures, so this
         // doesn't need to branch on which one it actually is.
-        if (rows[0]) parts.push(`-- ${obj.schema}.${obj.name}\nDROP ROUTINE IF EXISTS ${rows[0].signature};\n${rows[0].def};`);
+        if (rows[0]) {
+          destructive.push({ schema: obj.schema, name: obj.name, type: obj.type });
+          parts.push(`-- ${obj.schema}.${obj.name}\n${destructiveWarning(obj.type)}\nDROP ROUTINE IF EXISTS ${rows[0].signature};\n${rows[0].def};`);
+        }
       } else if (obj.type === "index") {
         const { rows } = await pool.query(
           tagInternal(`SELECT indexdef FROM pg_indexes WHERE schemaname = $1 AND indexname = $2`),
@@ -176,8 +207,9 @@ schemaRouter.post("/ddl", requireConnection, async (req, res) => {
           [obj.schema, obj.name]
         );
         if (rows[0]?.ddl) {
-          const dropStmt = `DROP TYPE IF EXISTS "${obj.schema}"."${obj.name}";`;
-          parts.push(`-- ${obj.schema}.${obj.name}\n${dropStmt}\n${rows[0].ddl}`);
+          destructive.push({ schema: obj.schema, name: obj.name, type: obj.type });
+          const dropStmt = `DROP TYPE IF EXISTS ${qualifiedName(obj.schema, obj.name)};`;
+          parts.push(`-- ${obj.schema}.${obj.name}\n${destructiveWarning(obj.type)}\n${dropStmt}\n${rows[0].ddl}`);
         }
       } else if (obj.type === "view") {
         // pg_dump reconstructs the full CREATE VIEW accurately — reuse it
@@ -185,10 +217,11 @@ schemaRouter.post("/ddl", requireConnection, async (req, res) => {
         const { stdout } = await execFileAsync("pg_dump", [
           "--schema-only", "--no-owner", "--no-privileges",
           "-h", host, "-p", String(port), "-U", user, "-d", dbName,
-          "-t", `"${obj.schema}"."${obj.name}"`,
+          "-t", qualifiedName(obj.schema, obj.name),
         ], { env: { ...process.env, PGPASSWORD: password }, maxBuffer: 10 * 1024 * 1024 });
-        const dropStmt = `DROP VIEW IF EXISTS "${obj.schema}"."${obj.name}";`;
-        parts.push(`-- ${obj.schema}.${obj.name}\n${dropStmt}\n${stripPgDumpNoise(stdout)}`);
+        destructive.push({ schema: obj.schema, name: obj.name, type: obj.type });
+        const dropStmt = `DROP VIEW IF EXISTS ${qualifiedName(obj.schema, obj.name)};`;
+        parts.push(`-- ${obj.schema}.${obj.name}\n${destructiveWarning(obj.type)}\n${dropStmt}\n${stripPgDumpNoise(stdout)}`);
       } else {
         // Tables: pg_dump reconstructs columns, constraints, indexes, and
         // defaults accurately. Non-destructive by request — CREATE TABLE IF
@@ -197,15 +230,15 @@ schemaRouter.post("/ddl", requireConnection, async (req, res) => {
         const { stdout } = await execFileAsync("pg_dump", [
           "--schema-only", "--no-owner", "--no-privileges",
           "-h", host, "-p", String(port), "-U", user, "-d", dbName,
-          "-t", `"${obj.schema}"."${obj.name}"`,
+          "-t", qualifiedName(obj.schema, obj.name),
         ], { env: { ...process.env, PGPASSWORD: password }, maxBuffer: 10 * 1024 * 1024 });
         const ddl = stripPgDumpNoise(stdout).replace(/^CREATE TABLE /m, "CREATE TABLE IF NOT EXISTS ");
         parts.push(`-- ${obj.schema}.${obj.name}\n${ddl}`);
       }
     }
 
-    res.json({ sql: parts.join("\n\n") });
+    res.json({ sql: parts.join("\n\n"), destructive });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(statusForError(err)).json({ error: err.message });
   }
 });

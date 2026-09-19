@@ -2,8 +2,11 @@ import { Router } from "express";
 import pkg from "pg";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { sslOptionFor } from "../pgSsl.js";
-import { tagInternal } from "../internalQueryTag.js";
+import { connectWithSslMode } from "../pgSsl.js";
+import { tagInternal, SPHURANA_APPLICATION_NAME } from "../internalQueryTag.js";
+import { quoteIdent, qualifiedName } from "../pgIdent.js";
+import { assertValidConnectionParams, InvalidConnectionParamsError } from "../validateConnectionParams.js";
+import { guardPoolErrors } from "../pgErrorGuard.js";
 
 const { Pool } = pkg;
 const execFileAsync = promisify(execFile);
@@ -11,17 +14,37 @@ const execFileAsync = promisify(execFile);
 export const diffRouter = Router();
 
 function poolConfig(side) {
-  const { host, port, database, user, password, ssl } = side || {};
+  const { host, port, database, user, password } = side || {};
   return {
     host,
     port: Number(port) || 5432,
     database,
     user,
     password,
-    ssl: sslOptionFor(ssl),
     connectionTimeoutMillis: 5000,
     max: 3,
+    application_name: SPHURANA_APPLICATION_NAME,
   };
+}
+
+// Opens and validates a pool for one side of the comparison, retrying
+// without SSL if that side's mode is "prefer" and the server flatly
+// doesn't support encrypted connections (see connectWithSslMode).
+async function openValidatedPool(side, label) {
+  try {
+    return await connectWithSslMode(side?.ssl, async (ssl) => {
+      const pool = guardPoolErrors(new Pool({ ...poolConfig(side), ssl }), `schemaDiff:${label}`);
+      try {
+        await pool.query(tagInternal("SELECT 1"));
+        return pool;
+      } catch (err) {
+        await pool.end().catch(() => {});
+        throw err;
+      }
+    });
+  } catch (err) {
+    throw new Error(`${label} connection failed: ${err.message}`);
+  }
 }
 
 // Pulled straight from pg_catalog rather than information_schema so a single
@@ -29,7 +52,7 @@ function poolConfig(side) {
 // lookups for object definitions (pg_get_functiondef, pg_get_viewdef, etc.
 // are all computed inline in the listing query itself).
 async function fetchFullSchema(pool) {
-  const [tableCols, viewRows, routineRows, typeRows, indexRows] = await Promise.all([
+  const [tableCols, constraintRows, viewRows, routineRows, typeRows, indexRows] = await Promise.all([
     pool.query(tagInternal(`
       SELECT n.nspname AS schema, c.relname AS table_name, a.attname AS column_name, a.attnum AS ordinal,
         format_type(a.atttypid, a.atttypmod) AS data_type,
@@ -42,6 +65,19 @@ async function fetchFullSchema(pool) {
       WHERE c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped
         AND n.nspname NOT IN ('pg_catalog', 'information_schema')
       ORDER BY n.nspname, c.relname, a.attnum
+    `)),
+    // PRIMARY KEY / UNIQUE / FOREIGN KEY / CHECK constraints — columns alone
+    // miss these entirely, so two tables with identical columns but a
+    // different FK or CHECK looked completely identical to the old diff.
+    pool.query(tagInternal(`
+      SELECT n.nspname AS schema, c.relname AS table_name,
+        con.conname AS name, pg_get_constraintdef(con.oid) AS definition
+      FROM pg_constraint con
+      JOIN pg_class c ON c.oid = con.conrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE con.contype IN ('p', 'u', 'f', 'c')
+        AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+      ORDER BY n.nspname, c.relname, con.conname
     `)),
     pool.query(tagInternal(`
       SELECT table_schema AS schema, table_name AS name,
@@ -88,12 +124,20 @@ async function fetchFullSchema(pool) {
   ]);
 
   const tables = new Map();
+  const ensureTable = (schema, name) => {
+    const key = `${schema}.${name}`;
+    if (!tables.has(key)) tables.set(key, { schema, name, columns: [], constraints: [] });
+    return tables.get(key);
+  };
   for (const row of tableCols.rows) {
-    const key = `${row.schema}.${row.table_name}`;
-    if (!tables.has(key)) tables.set(key, { schema: row.schema, name: row.table_name, columns: [] });
-    tables.get(key).columns.push({
+    ensureTable(row.schema, row.table_name).columns.push({
       name: row.column_name, dataType: row.data_type,
       nullable: row.nullable, default: row.column_default,
+    });
+  }
+  for (const row of constraintRows.rows) {
+    ensureTable(row.schema, row.table_name).constraints.push({
+      name: row.name, definition: row.definition,
     });
   }
 
@@ -109,7 +153,7 @@ async function fetchFullSchema(pool) {
 // Plain LCS line diff — fine for DDL-sized text (tens to low hundreds of
 // lines). Falls back to a blunt "replace" for pathologically large objects
 // so a huge system view can't blow up the O(n*m) DP table.
-function diffLines(oldText, newText) {
+export function diffLines(oldText, newText) {
   const a = (oldText || "").split("\n");
   const b = (newText || "").split("\n");
   if (a.length * b.length > 400000) {
@@ -145,7 +189,7 @@ async function dumpTableDDL(side, schema, name) {
     const { stdout } = await execFileAsync("pg_dump", [
       "--schema-only", "--no-owner", "--no-privileges",
       "-h", host, "-p", String(port), "-U", user, "-d", side.database,
-      "-t", `"${schema}"."${name}"`,
+      "-t", qualifiedName(schema, name),
     ], { env: { ...process.env, PGPASSWORD: password }, maxBuffer: 10 * 1024 * 1024 });
     return stdout.split("\n")
       .filter(l => { const x = l.trim(); return x !== "" && !x.startsWith("--") && !x.startsWith("SET ") && !x.startsWith("SELECT pg_catalog.set_config") && !x.startsWith("\\restrict") && !x.startsWith("\\unrestrict"); })
@@ -155,61 +199,99 @@ async function dumpTableDDL(side, schema, name) {
   }
 }
 
-function diffTableColumns(s, t) {
+export function diffTableColumns(s, t) {
   const sCols = new Map(s.columns.map(c => [c.name, c]));
   const tCols = new Map(t.columns.map(c => [c.name, c]));
-  const qname = `${t.schema}.${t.name}`;
+  const qname = qualifiedName(t.schema, t.name);
   const lines = [];
   for (const [name, tc] of tCols) {
     const sc = sCols.get(name);
     if (!sc) {
-      let def = `ADD COLUMN ${name} ${tc.dataType}`;
+      let def = `ADD COLUMN ${quoteIdent(name)} ${tc.dataType}`;
       if (!tc.nullable) def += " NOT NULL";
       if (tc.default) def += ` DEFAULT ${tc.default}`;
       lines.push({ m: "+", t: `ALTER TABLE ${qname} ${def};` });
     }
   }
   for (const [name, sc] of sCols) {
-    if (!tCols.has(name)) lines.push({ m: "-", t: `ALTER TABLE ${qname} DROP COLUMN ${sc.name};` });
+    if (!tCols.has(name)) lines.push({ m: "-", t: `ALTER TABLE ${qname} DROP COLUMN ${quoteIdent(sc.name)};` });
   }
   for (const [name, tc] of tCols) {
     const sc = sCols.get(name);
     if (!sc) continue;
-    if (sc.dataType !== tc.dataType) lines.push({ m: "+", t: `ALTER TABLE ${qname} ALTER COLUMN ${name} TYPE ${tc.dataType};` });
-    if (sc.nullable !== tc.nullable) lines.push({ m: "+", t: `ALTER TABLE ${qname} ALTER COLUMN ${name} ${tc.nullable ? "DROP NOT NULL" : "SET NOT NULL"};` });
+    if (sc.dataType !== tc.dataType) lines.push({ m: "+", t: `ALTER TABLE ${qname} ALTER COLUMN ${quoteIdent(name)} TYPE ${tc.dataType};` });
+    if (sc.nullable !== tc.nullable) lines.push({ m: "+", t: `ALTER TABLE ${qname} ALTER COLUMN ${quoteIdent(name)} ${tc.nullable ? "DROP NOT NULL" : "SET NOT NULL"};` });
     if (sc.default !== tc.default) {
       lines.push({ m: "+", t: tc.default
-        ? `ALTER TABLE ${qname} ALTER COLUMN ${name} SET DEFAULT ${tc.default};`
-        : `ALTER TABLE ${qname} ALTER COLUMN ${name} DROP DEFAULT;` });
+        ? `ALTER TABLE ${qname} ALTER COLUMN ${quoteIdent(name)} SET DEFAULT ${tc.default};`
+        : `ALTER TABLE ${qname} ALTER COLUMN ${quoteIdent(name)} DROP DEFAULT;` });
     }
   }
   if (lines.length === 0) return null;
   return { lines, sql: lines.map(l => l.t).join("\n") };
 }
 
-const REMOVE_TYPE_ORDER = { procedure: 0, function: 1, view: 2, index: 3, table: 4, type: 5 };
-const CREATE_TYPE_ORDER = { type: 0, table: 1, index: 2, view: 3, function: 4, procedure: 5 };
-const CHANGE_PHASE = { removed: 0, modified: 1, added: 2 };
+// PRIMARY KEY / UNIQUE / FOREIGN KEY / CHECK constraints. A constraint's
+// definition can't be altered in place — a changed one has to be dropped and
+// re-added, matching how Postgres itself requires you to do it.
+export function diffTableConstraints(s, t) {
+  const sCons = new Map((s.constraints || []).map(c => [c.name, c]));
+  const tCons = new Map((t.constraints || []).map(c => [c.name, c]));
+  const qname = qualifiedName(t.schema, t.name);
+  // Kept apart rather than emitted as one list, because they belong at
+  // opposite ends of the migration: drops have to happen before the column
+  // changes and adds have to happen after them. See the caller for why.
+  const drops = [];
+  const adds = [];
+  for (const [name, tc] of tCons) {
+    const sc = sCons.get(name);
+    if (!sc) {
+      adds.push({ m: "+", t: `ALTER TABLE ${qname} ADD CONSTRAINT ${quoteIdent(name)} ${tc.definition};` });
+    } else if (sc.definition !== tc.definition) {
+      // A definition can't be altered in place — Postgres requires the
+      // drop-and-re-add that this pair spells out.
+      drops.push({ m: "-", t: `ALTER TABLE ${qname} DROP CONSTRAINT ${quoteIdent(name)};` });
+      adds.push({ m: "+", t: `ALTER TABLE ${qname} ADD CONSTRAINT ${quoteIdent(name)} ${tc.definition};` });
+    }
+  }
+  for (const [name, sc] of sCons) {
+    if (!tCons.has(name)) drops.push({ m: "-", t: `ALTER TABLE ${qname} DROP CONSTRAINT ${quoteIdent(sc.name)};` });
+  }
+  if (drops.length === 0 && adds.length === 0) return null;
+  const lines = [...drops, ...adds];
+  return { drops, adds, lines, sql: lines.map(l => l.t).join("\n") };
+}
+
+const linesToSql = (lines) => (lines || []).map(l => l.t).join("\n");
+
+export const REMOVE_TYPE_ORDER = { procedure: 0, function: 1, view: 2, index: 3, table: 4, type: 5 };
+export const CREATE_TYPE_ORDER = { type: 0, table: 1, index: 2, view: 3, function: 4, procedure: 5 };
+export const CHANGE_PHASE = { removed: 0, modified: 1, added: 2 };
 
 diffRouter.post("/compare", async (req, res) => {
   const { source, target } = req.body || {};
   if (!source?.host || !source?.database || !target?.host || !target?.database) {
     return res.status(400).json({ error: "Both a source and a target connection are required." });
   }
+  try {
+    assertValidConnectionParams(source);
+    assertValidConnectionParams(target);
+  } catch (err) {
+    if (err instanceof InvalidConnectionParamsError) return res.status(400).json({ error: err.message });
+    throw err;
+  }
 
-  const sourcePool = new Pool(poolConfig(source));
-  const targetPool = new Pool(poolConfig(target));
-
+  let sourcePool, targetPool;
   try {
     try {
-      await sourcePool.query(tagInternal("SELECT 1"));
+      sourcePool = await openValidatedPool(source, "Source");
     } catch (err) {
-      return res.status(400).json({ error: `Source connection failed: ${err.message}` });
+      return res.status(400).json({ error: err.message });
     }
     try {
-      await targetPool.query(tagInternal("SELECT 1"));
+      targetPool = await openValidatedPool(target, "Target");
     } catch (err) {
-      return res.status(400).json({ error: `Target connection failed: ${err.message}` });
+      return res.status(400).json({ error: err.message });
     }
 
     const [src, tgt] = await Promise.all([fetchFullSchema(sourcePool), fetchFullSchema(targetPool)]);
@@ -228,16 +310,34 @@ diffRouter.post("/compare", async (req, res) => {
         const text = ddl ?? `-- (full definition unavailable)`;
         results.push({ name: key, type: "table", change: "added", lines: text.split("\n").map(l => ({ m: "+", t: l })), sql: ddl ?? text });
       } else if (s && !t) {
-        const sql = `DROP TABLE IF EXISTS "${s.schema}"."${s.name}";`;
+        const sql = `DROP TABLE IF EXISTS ${qualifiedName(s.schema, s.name)};`;
         const ddl = await dumpTableDDL(source, s.schema, s.name);
         const text = ddl ?? sql;
         results.push({ name: key, type: "table", change: "removed", lines: text.split("\n").map(l => ({ m: "-", t: l })), sql });
       } else {
-        const diff = diffTableColumns(s, t);
-        if (diff) {
+        // Either diff alone can be null (e.g. identical columns but a
+        // changed FK) — a table only counts as unmodified when BOTH are.
+        const colDiff = diffTableColumns(s, t);
+        const conDiff = diffTableConstraints(s, t);
+        if (colDiff || conDiff) {
+          // Order matters, and getting it wrong breaks the generated script
+          // on its own output. Dropping a column in Postgres silently
+          // auto-drops any constraint that depends on it, so emitting column
+          // drops first left the migration's own later "DROP CONSTRAINT" for
+          // that same constraint failing with "constraint does not exist" —
+          // halting the script partway through, after it had already applied
+          // real changes. Constraint drops therefore come first, then the
+          // column changes, then constraint adds last (a constraint can only
+          // be added once the columns it covers exist).
+          const sql = [
+            linesToSql(conDiff?.drops),
+            colDiff?.sql,
+            linesToSql(conDiff?.adds),
+          ].filter(Boolean).join("\n");
+          const fallbackLines = [...(conDiff?.drops || []), ...(colDiff?.lines || []), ...(conDiff?.adds || [])];
           const [sDdl, tDdl] = await Promise.all([dumpTableDDL(source, s.schema, s.name), dumpTableDDL(target, t.schema, t.name)]);
-          const lines = (sDdl && tDdl) ? diffLines(sDdl, tDdl) : diff.lines;
-          results.push({ name: key, type: "table", change: "modified", lines, sql: diff.sql });
+          const lines = (sDdl && tDdl) ? diffLines(sDdl, tDdl) : fallbackLines;
+          results.push({ name: key, type: "table", change: "modified", lines, sql });
         }
       }
     }
@@ -247,8 +347,8 @@ diffRouter.post("/compare", async (req, res) => {
     // convention as the Script Generator for anything that changed.
     const kinds = [
       { key: "views", type: "view",
-        buildCreate: r => `CREATE VIEW ${r.schema}.${r.name} AS\n${r.def};`,
-        buildDrop: r => `DROP VIEW IF EXISTS "${r.schema}"."${r.name}";`,
+        buildCreate: r => `CREATE VIEW ${qualifiedName(r.schema, r.name)} AS\n${r.def};`,
+        buildDrop: r => `DROP VIEW IF EXISTS ${qualifiedName(r.schema, r.name)};`,
         defText: r => r.def },
       { key: "functions", type: "function",
         buildCreate: r => `${r.def};`,
@@ -260,11 +360,11 @@ diffRouter.post("/compare", async (req, res) => {
         defText: r => r.def },
       { key: "types", type: "type",
         buildCreate: r => r.ddl,
-        buildDrop: r => `DROP TYPE IF EXISTS "${r.schema}"."${r.name}";`,
+        buildDrop: r => `DROP TYPE IF EXISTS ${qualifiedName(r.schema, r.name)};`,
         defText: r => r.ddl },
       { key: "indexes", type: "index",
         buildCreate: r => `${r.indexdef.replace(/^(CREATE(?: UNIQUE)? INDEX) /, "$1 IF NOT EXISTS ")};`,
-        buildDrop: r => `DROP INDEX IF EXISTS "${r.schema}"."${r.name}";`,
+        buildDrop: r => `DROP INDEX IF EXISTS ${qualifiedName(r.schema, r.name)};`,
         defText: r => r.indexdef },
     ];
 
@@ -308,6 +408,6 @@ diffRouter.post("/compare", async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: err.message });
   } finally {
-    await Promise.all([sourcePool.end().catch(() => {}), targetPool.end().catch(() => {})]);
+    await Promise.all([sourcePool?.end().catch(() => {}), targetPool?.end().catch(() => {})]);
   }
 });

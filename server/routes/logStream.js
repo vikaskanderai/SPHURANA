@@ -3,6 +3,7 @@ import { getConnection } from "../connectionStore.js";
 import { getLogStream, setLogStream, clearLogStream } from "../logStreamStore.js";
 import { parseLogChunk, LOG_LINE_PREFIX } from "../logLineParser.js";
 import { INTERNAL_QUERY_TAG, tagInternal } from "../internalQueryTag.js";
+import { targetKeyFor, claimTarget, releaseTarget } from "../logStreamTargets.js";
 
 export const logStreamRouter = Router();
 
@@ -37,7 +38,7 @@ function requireConnection(req, res, next) {
  * parses it, and advances the stored offset. Returns the user-visible entries
  * (Sphurana's own housekeeping queries filtered out).
  */
-async function readNewEntries(sessionId, stream) {
+export async function readNewEntries(sessionId, stream) {
   const { filename, size } = await currentFileAndSize(stream.client);
 
   let filenameToUse = stream.filename;
@@ -79,10 +80,29 @@ async function readNewEntries(sessionId, stream) {
 export async function stopInternal(sessionId, stream) {
   try {
     if (stream.client) {
-      if (stream.original) {
-        await alterSystemSet(stream.client, "log_min_duration_statement", stream.original.log_min_duration_statement);
-        await alterSystemSet(stream.client, "log_line_prefix", stream.original.log_line_prefix);
-        await stream.client.query(tagInternal("SELECT pg_reload_conf()"));
+      // Only actually revert the shared server-wide settings once EVERY
+      // session using this target has stopped — releaseTarget() tells us
+      // whether this was the last one, and hands back the real baseline
+      // (captured by whichever session was first) only when it was.
+      if (stream.targetKey) {
+        const { isLast, original } = releaseTarget(stream.targetKey, sessionId);
+        if (isLast && original) {
+          await alterSystemSet(stream.client, "log_min_duration_statement", original.log_min_duration_statement);
+          await alterSystemSet(stream.client, "log_line_prefix", original.log_line_prefix);
+          // /start turns logging_collector on when it finds it off, and that
+          // change outlives the stream: it's a postmaster-context GUC, so
+          // ALTER SYSTEM writes it into postgresql.auto.conf and it sticks
+          // there (taking effect at the next restart) long after Sphurana is
+          // done with it. Only revert when the recorded baseline says it was
+          // off — that's precisely the case where we were the ones who
+          // turned it on, so we're never writing back a value we never
+          // touched. (Undefined on a stream that started before this was
+          // recorded; treated as "don't touch".)
+          if (original.logging_collector && original.logging_collector !== "on") {
+            await alterSystemSet(stream.client, "logging_collector", original.logging_collector);
+          }
+          await stream.client.query(tagInternal("SELECT pg_reload_conf()"));
+        }
       }
       stream.client.release();
     }
@@ -91,61 +111,111 @@ export async function stopInternal(sessionId, stream) {
   }
 }
 
+// Guards the TOCTOU window between the getLogStream() check below and the
+// setLogStream() call that finally happens many awaits later (client.connect,
+// several queries, claimTarget's ALTER SYSTEMs, ...). Two concurrent /start
+// requests for the same session could otherwise both pass the check before
+// either one sets anything — both would check out a client and both would
+// call setLogStream(), with whichever finishes first's client silently
+// leaked (nothing left holding a reference to release it back to the pool).
+// Checked and set synchronously, in the same tick as the getLogStream()
+// check, so no other request's handler can interleave in between — Node's
+// single-threaded event loop makes that safe without any real locking.
+const startsInProgress = new Set();
+
 logStreamRouter.post("/start", requireConnection, async (req, res) => {
-  if (getLogStream(req.sessionID)) {
+  if (getLogStream(req.sessionID) || startsInProgress.has(req.sessionID)) {
     return res.status(409).json({ error: "Query log streaming is already active for this session." });
   }
-
-  const client = await req.dbConn.pool.connect();
+  startsInProgress.add(req.sessionID);
   try {
-    const { rows: [{ is_superuser }] } = await client.query(
-      tagInternal("SELECT current_setting('is_superuser') = 'on' AS is_superuser")
-    );
-    if (!is_superuser) {
-      client.release();
-      return res.status(403).json({ error: "Connect as a superuser to enable query logging." });
-    }
+    const client = await req.dbConn.pool.connect();
+    let targetKey, claimed = false;
+    try {
+      const { rows: [{ is_superuser }] } = await client.query(
+        tagInternal("SELECT current_setting('is_superuser') = 'on' AS is_superuser")
+      );
+      if (!is_superuser) {
+        client.release();
+        return res.status(403).json({ error: "Connect as a superuser to enable query logging." });
+      }
 
-    const { rows: [original] } = await client.query(tagInternal(`
-      SELECT current_setting('log_min_duration_statement') AS log_min_duration_statement,
-             current_setting('log_line_prefix') AS log_line_prefix,
-             current_setting('logging_collector') AS logging_collector,
-             pg_postmaster_start_time()::text AS postmaster_start
-    `));
-    const { rows: [{ pid: backendPid }] } = await client.query(tagInternal("SELECT pg_backend_pid() AS pid"));
+      // The cluster's own stable identity, not the host:port string this
+      // session happened to type in — so two sessions reaching the same
+      // physical server via a hostname vs. its IP (or any other spelling
+      // difference) still correctly share one target. pg_control_system()
+      // needs superuser (or pg_monitor), which the check above already
+      // guarantees.
+      const { rows: [{ system_identifier: systemIdentifier }] } = await client.query(
+        tagInternal("SELECT system_identifier::text AS system_identifier FROM pg_control_system()")
+      );
+      targetKey = targetKeyFor(systemIdentifier);
 
-    await alterSystemSet(client, "log_min_duration_statement", TARGET_LOG_MIN_DURATION);
-    await alterSystemSet(client, "log_line_prefix", LOG_LINE_PREFIX);
-    const collectorWasOff = original.logging_collector !== "on";
-    if (collectorWasOff) await alterSystemSet(client, "logging_collector", "on");
-    await client.query(tagInternal("SELECT pg_reload_conf()"));
+      const { rows: [original] } = await client.query(tagInternal(`
+        SELECT current_setting('log_min_duration_statement') AS log_min_duration_statement,
+               current_setting('log_line_prefix') AS log_line_prefix,
+               current_setting('logging_collector') AS logging_collector,
+               pg_postmaster_start_time()::text AS postmaster_start
+      `));
+      const { rows: [{ pid: backendPid }] } = await client.query(tagInternal("SELECT pg_backend_pid() AS pid"));
 
-    const base = {
-      client,
-      backendPid,
-      original: {
+      // Claim this target BEFORE touching any shared settings: only the
+      // session that actually creates the claim (isFirst) is the one whose
+      // `original` reading is the real baseline. A session that finds the
+      // target already claimed is joining a stream someone else started —
+      // the settings are already Sphurana's, so it must not overwrite the
+      // recorded baseline with its own (already-modified) reading, and
+      // doesn't need to re-apply ALTER SYSTEM at all.
+      const { isFirst } = claimTarget(targetKey, req.sessionID, {
         log_min_duration_statement: original.log_min_duration_statement,
         log_line_prefix: original.log_line_prefix,
-      },
-      leftover: "",
-      lastPollAt: Date.now(),
-    };
-
-    if (collectorWasOff) {
-      setLogStream(req.sessionID, {
-        ...base,
-        status: "pending_restart",
-        postmasterStartAtRequest: original.postmaster_start,
+        // Recorded even though only the first session ever changes it: it's
+        // what stopInternal uses to tell "we turned this on" from "it was
+        // already on", and so whether there's anything to put back.
+        logging_collector: original.logging_collector,
       });
-      return res.json({ status: "pending_restart", needsRestart: true });
-    }
+      claimed = true;
 
-    const { filename, size } = await currentFileAndSize(client);
-    setLogStream(req.sessionID, { ...base, status: "active", filename, offset: size });
-    res.json({ status: "active", needsRestart: false });
-  } catch (err) {
-    client.release();
-    res.status(500).json({ error: err.message });
+      const collectorWasOff = original.logging_collector !== "on";
+      if (isFirst) {
+        await alterSystemSet(client, "log_min_duration_statement", TARGET_LOG_MIN_DURATION);
+        await alterSystemSet(client, "log_line_prefix", LOG_LINE_PREFIX);
+        if (collectorWasOff) await alterSystemSet(client, "logging_collector", "on");
+        await client.query(tagInternal("SELECT pg_reload_conf()"));
+      }
+
+      const base = {
+        client,
+        backendPid,
+        targetKey,
+        leftover: "",
+        lastPollAt: Date.now(),
+      };
+
+      if (collectorWasOff) {
+        setLogStream(req.sessionID, {
+          ...base,
+          status: "pending_restart",
+          postmasterStartAtRequest: original.postmaster_start,
+        });
+        return res.json({ status: "pending_restart", needsRestart: true });
+      }
+
+      const { filename, size } = await currentFileAndSize(client);
+      setLogStream(req.sessionID, { ...base, status: "active", filename, offset: size });
+      res.json({ status: "active", needsRestart: false });
+    } catch (err) {
+      // Roll back the claim if we made one — otherwise a session that failed
+      // to fully start (no logStreamStore entry ever created, so stopInternal
+      // will never run for it) would leave itself permanently registered
+      // against this target, and the real last session to stop would never
+      // see isLast:true.
+      if (claimed) releaseTarget(targetKey, req.sessionID);
+      client.release();
+      res.status(500).json({ error: err.message });
+    }
+  } finally {
+    startsInProgress.delete(req.sessionID);
   }
 });
 

@@ -9,11 +9,30 @@ import { networkScanRouter } from "./routes/networkScan.js";
 import { schemaRouter } from "./routes/schema.js";
 import { diffRouter } from "./routes/schemaDiff.js";
 import { startLogStreamWatchdog } from "./logStreamWatchdog.js";
+import { startConnectionPoolWatchdog } from "./connectionPoolWatchdog.js";
+import { requireEnvOrExit } from "./requireEnv.js";
+
+requireEnvOrExit();
 
 const app = express();
+
+// Only trust X-Forwarded-For from a proxy connecting via loopback — i.e.
+// Vite's dev proxy (server/index.js runs behind it under `npm run dev`,
+// always connecting to localhost:4000 from the same machine), never from an
+// arbitrary client. A blanket `trust proxy: true` would let anyone hitting
+// this port directly spoof their own X-Forwarded-For and dodge the login
+// lockout entirely — the opposite failure from the one this fixes.
+app.set("trust proxy", "loopback");
+
 app.use(express.json());
+
+// Held onto explicitly (rather than letting express-session create its own
+// internal default) so the connection-pool watchdog can ask it which
+// sessions are still valid.
+const sessionStore = new session.MemoryStore();
 app.use(session({
-  secret: process.env.SESSION_SECRET || "dev-secret",
+  store: sessionStore,
+  secret: process.env.SESSION_SECRET,
   resave: false,
   saveUninitialized: false,
   cookie: { httpOnly: true, maxAge: 1000 * 60 * 60 * 8 },
@@ -28,6 +47,7 @@ app.use("/api/schema", requireAuth, schemaRouter);
 app.use("/api/diff", requireAuth, diffRouter);
 
 startLogStreamWatchdog();
+startConnectionPoolWatchdog(sessionStore);
 
 const port = process.env.API_PORT || 4000;
 app.listen(port, () => {

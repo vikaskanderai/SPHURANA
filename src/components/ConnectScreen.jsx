@@ -12,7 +12,7 @@ function PasswordField({ value, onChange }) {
     <div>
       <label className={labelCls}>Password</label>
       <div className="relative">
-        <input className={`${inputCls} pr-9`} type={show ? "text" : "password"} value={value} onChange={onChange} />
+        <input className={`${inputCls} pr-9`} type={show ? "text" : "password"} value={value} onChange={onChange} autoComplete="current-password" />
         <button type="button" className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500" onClick={() => setShow(s => !s)}>
           {show ? <EyeOff size={14} /> : <Eye size={14} />}
         </button>
@@ -148,7 +148,7 @@ export function ConnectScreen({ onConnected }) {
               {picked && (
                 <>
                   <div className="mb-3"><label className={labelCls}>Database</label><input className={inputCls} placeholder="billing" value={form.database} onChange={set("database")} /></div>
-                  <div className="mb-3"><label className={labelCls}>Username</label><input className={inputCls} placeholder="postgres" value={form.user} onChange={set("user")} /></div>
+                  <div className="mb-3"><label className={labelCls}>Username</label><input className={inputCls} placeholder="postgres" value={form.user} autoComplete="username" onChange={set("user")} /></div>
                   <div className="mb-3"><PasswordField value={form.password} onChange={set("password")} /></div>
                 </>
               )}
@@ -163,16 +163,16 @@ export function ConnectScreen({ onConnected }) {
               </div>
               <div className="mb-3"><label className={labelCls}>Database</label><input className={inputCls} placeholder="billing" value={form.database} onChange={set("database")} /></div>
               <div className="flex gap-2.5 mb-3">
-                <div className="flex-1"><label className={labelCls}>Username</label><input className={inputCls} placeholder="postgres" value={form.user} onChange={set("user")} /></div>
+                <div className="flex-1"><label className={labelCls}>Username</label><input className={inputCls} placeholder="postgres" value={form.user} autoComplete="username" onChange={set("user")} /></div>
                 <div className="flex-1"><PasswordField value={form.password} onChange={set("password")} /></div>
               </div>
               <div className="mb-3">
                 <label className={labelCls}>SSL mode</label>
                 <select className={inputCls} value={form.ssl} onChange={set("ssl")}>
-                  <option value="disable">disable</option>
-                  <option value="prefer">prefer</option>
-                  <option value="require">require</option>
-                  <option value="verify-full">verify-full</option>
+                  <option value="disable">Disable — no encryption</option>
+                  <option value="prefer">Prefer — encrypt if the server supports it</option>
+                  <option value="require">Require — encrypted, certificate not verified</option>
+                  <option value="verify-full">Verify full — encrypted, certificate &amp; hostname verified</option>
                 </select>
               </div>
             </>
@@ -193,7 +193,7 @@ export function ConnectScreen({ onConnected }) {
           </button>
           {connectError && <div className="text-rose-400 text-sm mt-2.5">{connectError}</div>}
         </div>
-        <div className="text-slate-600 text-sm mt-4">Credentials are used only for this session</div>
+        <div className="text-slate-600 text-sm mt-4">Sent only to the Postgres server you connect to — never stored</div>
       </div>
     </div>
   );

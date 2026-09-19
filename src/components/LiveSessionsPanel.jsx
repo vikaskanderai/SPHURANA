@@ -11,7 +11,11 @@ export function LiveSessionsPanel({ db }) {
   const [rows, setRows] = useState([]);
   const [error, setError] = useState("");
   const [killingPid, setKillingPid] = useState(null);
+  const [confirmTarget, setConfirmTarget] = useState(null); // { pid, backendStart } | null
   const timerRef = useRef(null);
+  const confirmTimerRef = useRef(null);
+
+  useEffect(() => () => clearTimeout(confirmTimerRef.current), []);
 
   useEffect(() => {
     let cancelled = false;
@@ -32,10 +36,10 @@ export function LiveSessionsPanel({ db }) {
     return () => { cancelled = true; clearInterval(timerRef.current); };
   }, [monitoring]);
 
-  const kill = async (pid) => {
+  const kill = async (pid, backendStart) => {
     setKillingPid(pid);
     try {
-      await api.post(`/activity/${pid}/terminate`);
+      await api.post(`/activity/${pid}/terminate`, { backendStart });
       const data = await api.get("/activity");
       setRows(data);
     } catch (e) {
@@ -45,8 +49,32 @@ export function LiveSessionsPanel({ db }) {
     }
   };
 
+  // Terminating a session is real and irreversible (it can drop someone
+  // else's in-flight transaction), and this table auto-refreshes every 2s,
+  // so a single stray click is plausible. First click arms a 3s confirm
+  // window; a second click within it actually kills the session.
+  //
+  // Postgres reuses pids — the session at this pid a moment ago (when the
+  // window armed) might not be the session at this pid now. backendStart
+  // (Postgres's own per-session identifier) is captured at arm-time and
+  // frozen, not re-read from the row at confirm-time, and sent to the
+  // server for verification: if a different session has since taken the
+  // same pid, the server refuses rather than killing the wrong one.
+  const requestKill = (row) => {
+    clearTimeout(confirmTimerRef.current);
+    if (confirmTarget && confirmTarget.pid === row.pid && confirmTarget.backendStart === row.backendStart) {
+      const { pid, backendStart } = confirmTarget;
+      setConfirmTarget(null);
+      kill(pid, backendStart);
+      return;
+    }
+    setConfirmTarget({ pid: row.pid, backendStart: row.backendStart });
+    confirmTimerRef.current = setTimeout(() => setConfirmTarget(null), 3000);
+  };
+
   const dbScoped = db && db !== "all" ? rows.filter(r => r.db === db) : rows;
-  const filtered = dbScoped.filter(r => r.user.includes(q) || r.db.includes(q) || r.query.toLowerCase().includes(q.toLowerCase()));
+  const ql = q.toLowerCase();
+  const filtered = dbScoped.filter(r => r.user.toLowerCase().includes(ql) || r.db.toLowerCase().includes(ql) || r.query.toLowerCase().includes(ql));
   const counts = {
     active: dbScoped.filter(r => r.state === "active").length,
     waiting: dbScoped.filter(r => r.state === "waiting").length,
@@ -98,9 +126,21 @@ export function LiveSessionsPanel({ db }) {
               <td className="font-mono text-slate-400 px-2.5 py-2 border-b border-slate-800 text-sm max-w-[280px] truncate" title={r.query}>{r.query}</td>
               <td className="font-mono px-2.5 py-2 border-b border-slate-800 text-sm">{r.dur}</td>
               <td className="px-2.5 py-2 border-b border-slate-800">
-                <button className="text-slate-500 hover:text-rose-400 disabled:opacity-40" disabled={!monitoring || killingPid === r.pid} onClick={() => kill(r.pid)}>
-                  {killingPid === r.pid ? <Loader2 size={16} className="animate-spin" /> : <XCircle size={16} />}
-                </button>
+                {confirmTarget && confirmTarget.pid === r.pid && confirmTarget.backendStart === r.backendStart ? (
+                  <button
+                    className="flex items-center gap-1 text-rose-400 text-xs font-medium bg-rose-500/10 border border-rose-500 rounded px-2 py-1 disabled:opacity-40 whitespace-nowrap"
+                    disabled={!monitoring || killingPid === r.pid}
+                    onClick={() => requestKill(r)}
+                    title="Click again to terminate this session"
+                  >
+                    {killingPid === r.pid ? <Loader2 size={13} className="animate-spin" /> : <XCircle size={13} />}
+                    Confirm kill?
+                  </button>
+                ) : (
+                  <button className="text-slate-500 hover:text-rose-400 disabled:opacity-40" disabled={!monitoring} onClick={() => requestKill(r)} title="Terminate this session">
+                    <XCircle size={16} />
+                  </button>
+                )}
               </td>
             </tr>
           ))}
