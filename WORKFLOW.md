@@ -23,7 +23,7 @@ The frontend never talks to Postgres directly — it can't; browsers can't open 
 
 Why the pool isn't just "in the session": `express-session` serializes session data (to memory/a store); a live `pg.Pool` object with open sockets can't be serialized. So it lives in a plain `Map` in `connectionStore.js`, addressed by session ID, alongside the (serializable) session cookie that identifies which entry belongs to which browser.
 
-**Infrastructure protecting this flow**: Login attempts are rate-limited per IP ([loginLockout.js](server/loginLockout.js)); the app refuses to start without required env vars ([requireEnv.js](server/requireEnv.js)); and stale/orphaned pools are periodically cleaned up ([connectionPoolWatchdog.js](server/connectionPoolWatchdog.js)). See [Infrastructure modules](#infrastructure-modules-stability-and-security) below for details.
+**Infrastructure protecting this flow**: Login attempts are throttled per IP by queueing rather than refusing, so valid credentials are never turned away ([loginLockout.js](server/loginLockout.js)); concurrent logged-in sessions are capped ([activeSessions.js](server/activeSessions.js)) and so is the total number of Postgres backends held across all of them ([connectionStore.js](server/connectionStore.js)); the app refuses to start without required env vars ([requireEnv.js](server/requireEnv.js)); and stale/orphaned pools are periodically cleaned up ([connectionPoolWatchdog.js](server/connectionPoolWatchdog.js)). See [Infrastructure modules](#infrastructure-modules-stability-and-security) below for details.
 
 ## Activity Monitor data flow
 
@@ -93,7 +93,7 @@ sequenceDiagram
     API->>PG: ALTER SYSTEM SET log_min_duration_statement=0, log_line_prefix=... ; SELECT pg_reload_conf()
     alt logging_collector was off
         API-->>UI: needsRestart: true
-        Note over API,PG: logging_collector only takes effect after a full Postgres restart —<br/>the app never restarts it itself, just detects when a human has
+        Note over API,PG: logging_collector only takes effect after a restart
         loop until restart detected
             UI->>API: GET /status
             API->>PG: has pg_postmaster_start_time() changed?
@@ -196,7 +196,7 @@ sequenceDiagram
     UI->>API: POST /diff/compare {source, target}
     API->>SrcPG: open ad-hoc pool, fetch full schema
     API->>TgtPG: open ad-hoc pool, fetch full schema
-    API->>API: diff tables column-by-column; diff everything<br/>else by definition text; sort into a safe migration order
+    API->>API: diff tables & everything else; sort migration order
     API-->>UI: {diffs: [...], migrationSql}
     API->>SrcPG: pool.end()
     API->>TgtPG: pool.end()
@@ -230,11 +230,31 @@ At startup (called from `server/index.js`), validates that three required enviro
 
 ### `loginLockout.js` — Brute-force protection
 
-A simple, in-memory tracker of failed login attempts per client IP. After 5 failed attempts within a 5-minute window, that IP is locked out for another 5 minutes. There is only one real account (the `SPHURANA_USER` from `.env`), so per-IP tracking is sufficient — per-username tracking would add nothing.
+An in-memory, per-client-IP throttle on login attempts. There is only one real account (the `SPHURANA_USER` from `.env`), so per-IP tracking is sufficient — per-username tracking would add nothing.
 
-**Implementation**: A `Map` keyed by client IP stores each IP's failure history. When a login attempt fails, the code records the timestamp; when the same IP attempts again, it checks whether any failures are still within the time window, counts them, and either resets the clock or rejects the attempt if over threshold. A periodic sweep (runs every 5 minutes) cleans up stale entries whose lockout window has fully expired, preventing the Map from growing unbounded on a long-running process or one hit by many transient IPs.
+**It queues; it does not lock out.** This is the central design decision, and it exists because of a specific failure mode. With exactly one account, *any* throttle that refuses an attempt also refuses the real operator: a third party who never guesses the password correctly can still make valid credentials come back as an error, just by failing a few times from the same apparent IP. Two earlier versions of this module both had that property — first a flat 5-minute hard lockout, then a shorter exponential one — differing only in how long the operator stayed shut out.
 
-**What it doesn't protect against**: this is not a distributed rate-limit across multiple attacker IPs, and it's not hardened against IP spoofing (a proxy can forge X-Forwarded-For headers). For hostile networks, deploy behind a reverse proxy or WAF layer. This is per-process, per-machine — if you scale Sphurana across multiple nodes, each one tracks lockouts independently.
+**Implementation**: each attempt *reserves the next evaluation slot* for its IP, waits for it, and is then genuinely evaluated. So a correct password always succeeds; it may just arrive late. The first 3 failures cost no wait at all (typos shouldn't be punished), after which the spacing between an IP's attempts doubles — 1s, 2s, 4s … capped at 30s.
+
+Rate limiting survives precisely because slots are *reserved*, not merely measured: firing a thousand guesses concurrently buys an attacker nothing, because each one claims its own later slot rather than all reading "it's clear now" and evaluating together. The only request still turned away outright is one arriving when that IP's queue is already deeper than 30s — genuine flooding — and that backlog drains on its own rather than being re-armed by each new failure. A periodic sweep clears entries for IPs that never return, so the `Map` can't grow unbounded on a long-running process.
+
+**What it doesn't protect against**: this is not a distributed rate-limit across multiple attacker IPs, and it's not hardened against IP spoofing (though `trust proxy` is deliberately scoped to `loopback` so only a local proxy hop — Vite's dev proxy — can set `X-Forwarded-For`). For hostile networks, deploy behind a reverse proxy or WAF layer. This is per-process, per-machine — if you scale Sphurana across multiple nodes, each one throttles independently.
+
+### `activeSessions.js` — Concurrent session cap
+
+Tracks which sessions are currently logged in and caps how many may exist at once (`SPHURANA_MAX_SESSIONS`, default 10).
+
+**Why this matters**: there is one shared credential, and nothing previously limited how many sessions it could create — 120 logins produced 120 live sessions, all accepted. That matters twice over. It is the multiplier that turns a *per-session* connection cap into no cap at all (see `connectionStore.js` below), and `express-session`'s `MemoryStore` — which this app uses, and which is explicitly documented as leaking rather than being production-grade — grows alongside it. Capping concurrent sessions bounds both, and is what makes `MemoryStore` defensible here: its documented failure mode is unbounded growth, and this removes the "unbounded" part. A real session store would still be the right call if Sphurana ever ran multi-process, since `MemoryStore` is per-process.
+
+**It evicts, rather than refusing.** Refusing a *new* login at the cap would lock the real operator out of a fresh browser until old sessions aged out on their own — the same "a throttle that denies the only account" shape that `loginLockout.js` exists to avoid. Instead the stalest session is evicted, which can only ever log out an older session belonging to whoever already holds the credential. Eviction runs the same teardown as `/logout`: stop the log stream first (it holds a checked-out client, and `pool.end()` would otherwise hang waiting on it), then close the session's pools, then destroy the stored session so its cookie stops working.
+
+### `connectionStore.js` — Connection caps
+
+Beyond holding each session's live `pg.Pool` objects, `connectionStore` enforces two limits, and the distinction between them matters.
+
+`MAX_CONNECTIONS_PER_SESSION` (10) bounds a single session. On its own it bounds *nothing about the server*: `/db/connect` lets a client name each connection arbitrarily, and Schema Diff / Script Generator open another pool per distinct database browsed, so with no limit on concurrent sessions, N sessions × 10 pools still exhausts the target. That was reproduced against a real Postgres with `max_connections=50`, where 9 concurrent sessions drove it to `FATAL: sorry, too many clients already` and locked an unrelated `psql` out of the database entirely. Sphurana staying up while making the database unusable for everyone else is not an acceptable failure mode for an ops console.
+
+`MAX_TOTAL_BACKENDS` (`SPHURANA_MAX_BACKENDS`, default 40) is therefore the bound that actually matters, and it is counted in **backends, not pools** — a pool is up to its `max` connections, not one, and the primary pool (`max: 5`) and per-database schema pools (`max: 3`) differ. A pool that declares no `max` is charged pg's default of 10 rather than 1, since undercounting would defeat the cap. Replacing an existing connection name is charged only the *net* change, so reconnecting `primary` at the cap still works. The default leaves headroom under a stock `max_connections` of 100 while still allowing several concurrent operators.
 
 ### `connectionPoolWatchdog.js` — Session cleanup
 
@@ -279,3 +299,25 @@ DROP TABLE "my""table";  -- correct
 **Is this closing an injection hole?** No — the schema and object names come from prior parameterized `SELECT` queries against the catalog. By the time `pgIdent` runs, the name has already been validated to exist in the database. This is defensive programming to ensure legitimate names are rendered correctly, not a security boundary.
 
 **Used in**: Schema Diff when generating migration scripts (`routes/schemaDiff.js`), Script Generator when using `pg_dump`'s `-t` option, and Activity Monitor's kill button (`pg_terminate_backend` takes an `int` PID, not a name, but the principle of quoting names appears elsewhere).
+
+### `validateConnectionParams.js` — Crash guard: malformed connection input
+
+Rejects anything that isn't a plain non-empty string before it can be handed to `new Pool(...)` / `new Client(...)` as a `host`, `database`, `user` or `password`.
+
+**Why this is a crash guard and not just validation**: `pg`'s wire-protocol serializer iterates every connection option and calls `Buffer.byteLength(value)` on it with no type check. Hand it an array or an object and that throws `TypeError [ERR_INVALID_ARG_TYPE]` **synchronously, inside a socket `connect` callback** — which is not inside any promise chain. A `try/catch` around the query doesn't see it. The pool's own `'error'` handler doesn't see it. Node sees an uncaught exception and kills the process, so a single malformed request takes the API down *for every session*, not just the one that sent it. Verified directly against a real `pg.Pool`, with both a `try/catch` and a pool error handler in place — neither caught it.
+
+**Where it runs**: `db.js`'s `/test` and `/connect`, and `schemaDiff.js`'s `/compare`, all of which build a connection config straight from a request body. `assertValidDatabaseName` covers the same hazard for a database name arriving on its own — those are easy to miss, because a query string doesn't look like connection input, yet Express turns a repeated key (`?db=x&db=y`) into an **array** without anyone asking. It's enforced inside `getPoolForDatabase` (`schemaConnections.js`) rather than at each route, since that's the single point every caller's database name funnels through on its way to `pg` — so every current and future caller inherits the check.
+
+A rejected value is reported as a `400`: it's the caller's malformed input, not a server fault.
+
+### `pgErrorGuard.js` — Crash guard: unhandled pg `'error'` events
+
+Attaches an `'error'` listener to every `pg.Pool` and `pg.Client` this app creates, logging the error instead of letting it escape.
+
+**Why this is necessary**: `Pool` and `Client` are Node `EventEmitter`s, and Node's `EventEmitter` contract is that emitting `'error'` with *zero* listeners rethrows it. Postgres can terminate any backend at any time for reasons entirely outside this app's control — a DBA's own `pg_terminate_backend`, an idle-session timeout, a resource limit — and `pg` faithfully surfaces that as an `'error'` event. With no listener, one dropped connection is an uncaught exception that ends the process.
+
+This was not theoretical: terminating one of Sphurana's *own* pooled connections from its Activity Monitor — an ordinary user action, no malformed input involved — reproducibly crashed the entire backend. (Activity Monitor now also filters Sphurana's own connections out of the killable list via `application_name`, so that particular path isn't reachable from the UI any more; the guard remains because every other cause still is.)
+
+**The rule this encodes**: every construction site gets guarded, including ones whose failure looks unreachable. The network scanner's probe client is the clearest case — it dials arbitrary LAN hosts that owe it nothing (firewalls, IDS appliances and printers all routinely accept a connection then reset it), and the timeout race in `verifyPostgres` can abandon that client while it's still live, leaving windows where no pending promise exists to absorb the error. The guard costs one listener; being wrong about reachability costs the whole process.
+
+**Note on log noise**: the guard only fires for errors that would otherwise be uncaught — errors arriving while a `connect()`/`query()` promise is pending are routed into that promise as a normal rejection instead. A full LAN sweep across unreachable and resetting hosts produces zero guard log lines, so this doesn't turn routine scan failures into console spam.
