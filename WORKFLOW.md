@@ -1,6 +1,6 @@
 # How Sphurana actually works
 
-A map of what happens end-to-end, so you don't have to reread the source to remember. See [README.md](README.md) for setup/running.
+A map of what happens end-to-end, so you don't have to reread the source to remember. See [README.md](README.md) for setup and local development, and [DEPLOYMENT.md](DEPLOYMENT.md) for running it on a real host.
 
 ## Architecture
 
@@ -16,7 +16,7 @@ The frontend never talks to Postgres directly — it can't; browsers can't open 
 
 ## Session lifecycle
 
-1. **Login** (`POST /api/auth/login`, [auth.js](server/routes/auth.js)) checks credentials against `.env` values and sets `req.session.user`. This is a session for *the Sphurana app itself* — separate from any Postgres connection.
+1. **Login** (`POST /api/auth/login`, [auth.js](server/routes/auth.js)) resolves the submitted credentials to one of two fixed accounts ([roles.js](server/roles.js)) and sets `req.session.user` and `req.session.role`. This is a session for *the Sphurana app itself* — separate from any Postgres connection.
 2. **Connect** (`POST /api/db/connect`, [db.js](server/routes/db.js)) opens a real `pg.Pool` to whatever host/port/database/user was entered, runs `SELECT 1` to confirm it works, then stores the pool in [connectionStore.js](server/connectionStore.js) keyed by `req.sessionID` under the name `"primary"`.
 3. **Every subsequent request** (Activity Monitor polls, etc.) looks up that same session's `"primary"` pool and reuses it — no new connection per request.
 4. **Sign out** (`POST /api/auth/logout`) destroys the session *and* calls `closeAllConnections`, which calls `pool.end()` on everything stored for that session. Nothing is left dangling on the Postgres server afterward (verified — see below).
@@ -54,7 +54,8 @@ The `state` badge shown in the UI isn't a raw Postgres column — it's derived: 
 
 | Feature | Status | Notes |
 |---|---|---|
-| Login | Real | Checked against `.env`, session-based |
+| Login | Real | Two fixed accounts (`Sphurana_dev`, `Sphurana_app`), passwords from `.env`, session-based |
+| Access Control | Real | Developer-only screen; grants `Sphurana_app` per-screen access, enforced server-side per route (see below) |
 | Connect — Manual entry | Real | Actually tests/opens a `pg.Pool` |
 | Connect — Scan network | Real | Real TCP sweep of the local subnet(s) + Postgres handshake verification (see below) |
 | Activity Monitor — live sessions | Real | Polls `pg_stat_activity`, real kill button |
@@ -220,17 +221,50 @@ sequenceDiagram
 
 ## Infrastructure modules (stability and security)
 
-Five small, purpose-built modules handle critical cross-cutting concerns — none of them implement user-facing features, but all of them are essential to reliable, safe operation. They have no external dependencies (by design) and are extensively unit-tested.
+A set of small, purpose-built modules handles the cross-cutting concerns — who may see what, what the app refuses to start without, what it refuses to let a client do, and what it cleans up behind itself. Almost none of them implement a user-facing feature, but all of them are load-bearing for reliable, safe operation. They have no external dependencies (by design) and are extensively unit-tested.
+
+### `roles.js` / `screenAccess.js` — Two accounts, and who sees what
+
+Sphurana has exactly two accounts — `Sphurana_dev` (developer) and `Sphurana_app` (application engineer) — whose **usernames are fixed in code**, with only the passwords configurable. That's deliberate rather than incidental: the entire access model keys off *which* of the two you are, so a deployment that could rename or add accounts would be one where "developer" no longer reliably means developer.
+
+`screenAccess.js` stores which screens `Sphurana_app` may see. Three decisions inside it are worth the words:
+
+**It's a JSON file, not a database row.** Sphurana has no database of its own — it connects to whichever Postgres you point it at, and those are the servers being operated *on*, not a place to keep the console's own configuration. A file next to `.env` is the same trust boundary as the passwords already sitting there. It's written atomically (temp file, then rename) so an interrupted write can't leave a truncated file that the next startup reads as "nothing configured" — which would be a silent lockout.
+
+**It fails closed.** Missing file, malformed JSON, unexpected shape: all fall back to *no access*, never to open. Unknown screen ids are dropped rather than rejected, so a config file that outlives a rename or removal of a screen still loads instead of becoming unreadable.
+
+**The developer's access isn't stored at all.** `screensForRole` returns everything for the developer by construction, so there is no configuration — valid or corrupt — that can lock the only account able to *edit* configurations out of doing so.
+
+**Enforcement is server-side, per route.** `requireScreen(id)` in [auth.js](server/routes/auth.js) gates each feature router in `index.js`; the sidebar only decides what's convenient to click. An ungranted screen's endpoints return `403` whether or not the browser ever showed a button, and `/api/db` and `/api/network/scan` are gated with `requireAnyScreen` instead of a specific screen, because connecting (and scanning to find something to connect to) is a prerequisite for *whichever* screen an account was granted. That was originally implemented as no gate at all, which was a real hole: an Application Engineer granted **nothing** could still sweep the LAN for Postgres servers and enumerate every database on whatever it connected to, while the UI told them — and the developer configuring them — that they had no access. An account with zero screens has nothing to prepare *for*, so the prerequisite is meaningless to it and is refused. Permissions are resolved per request rather than captured at login, so a revocation bites immediately instead of at the engineer's next sign-in.
+
+Query Log is a separate grant from Activity Monitor despite sharing a tab strip: the live view reads `pg_stat_activity`, while starting the log runs `ALTER SYSTEM` against instance-wide settings and needs superuser. Bundling them would mean granting one silently granted the other.
 
 ### `requireEnv.js` — Startup validation
 
-At startup (called from `server/index.js`), validates that three required environment variables are present: `SESSION_SECRET`, `SPHURANA_USER`, and `SPHURANA_PASSWORD`. If any are missing, the process refuses to start with a loud error message naming what's missing.
+At startup (called from `server/index.js`), validates that three required environment variables are present: `SESSION_SECRET`, `SPHURANA_DEV_PASSWORD`, and `SPHURANA_APP_PASSWORD`. Both account passwords are required, not just one — setting only the developer's would leave `Sphurana_app` unreachable with no error anywhere, which looks like a bug in login rather than a missing line in `.env`. If any are missing, the process refuses to start with a loud error message naming what's missing.
 
 **Why this matters:** an incomplete `.env` used to silently fall back to defaults (empty `SESSION_SECRET`, `undefined` user/password), which meant login would mysteriously fail or — worse — the app would run on a weak shared secret for months before anyone noticed. Failing at *startup* means a broken configuration is discovered immediately.
 
+
+**Numeric settings are validated too, and the ordering matters.** The optional caps and ports (`SPHURANA_MAX_SESSIONS`, `SPHURANA_MAX_BACKENDS`, `PORT`, `API_PORT`) are read by the modules that use them, which happens at *import* time — before `requireEnvOrExit()` gets a chance to run, since imports are evaluated first. So those modules can't throw on a bad value without producing a stack trace instead of a message, and they can't return an invalid one without it resurfacing later as something cryptic and far away. They parse via [envNumbers.js](server/envNumbers.js), fall back to their default, and record the problem; `requireEnvOrExit` reports everything recorded and exits.
+
+The ports are the exception to "already recorded by now": they're read fresh on every call so Vite's proxy target and the server's listen port can't drift apart, so `requireEnvOrExit` probes them explicitly. Without that, a bad `PORT` would slip past validation and surface as a `RangeError` out of `app.listen()`.
+
+**Why `Number(x) || default` was wrong**, in five places: `0` is falsy so an explicit zero silently became the default with no signal it had been ignored; garbage parsed to `NaN` and propagated through arithmetic (`NaN + 1000`) to fail much later; and nothing checked range or integrality, so a negative session cap turned the eviction loop into a crash on the first login, and a `PORT` in the top 1000 of the valid range produced an API port above 65535 that Node rejected at `listen()`.
+
+### `devPorts.js` — One source of truth for the dev ports
+
+Lives at the repo root, not under `server/`, because [vite.config.js](vite.config.js) imports it as well as [server/index.js](server/index.js). Vite proxies `/api` to the backend, so the two have to agree on a port number; deriving both from one input is what makes disagreeing impossible. A plain `npm run dev` gets the unchanged 5173 / 4000.
+
+**What `PORT` is for**: running a second checkout beside one that already holds the defaults. Setting it moves the web port, and the API port is then derived from it (`PORT + 1000`) rather than read from config.
+
+**Why `PORT` has to be consulted before `API_PORT`, not after** — this was a real bug, and the asymmetry causing it is easy to miss: `server/index.js` loads `.env` (which usually sets `API_PORT`) and `vite.config.js` does not. So when the lookup checked `API_PORT` first, the server saw it and listened there while Vite fell through to the derived port and proxied somewhere else — every request 502'd, from a config file only one of the two processes had read. Deriving from `PORT` first means both sides compute the same answer from the same visible input.
+
+**Why the offset goes downward near the ceiling**: `PORT + 1000` runs off the end of the port range for any `PORT` in the top 1000 of it — `PORT=65000` produced 66000, which isn't a port, and which Node rejects at `listen()` with a `RangeError` pointing nowhere near the setting responsible. Above 64535 the offset is applied downward instead; that branch can't underflow, since it only triggers well above 1000.
+
 ### `loginLockout.js` — Brute-force protection
 
-An in-memory, per-client-IP throttle on login attempts. There is only one real account (the `SPHURANA_USER` from `.env`), so per-IP tracking is sufficient — per-username tracking would add nothing.
+An in-memory, per-client-IP throttle on login attempts. The account set is fixed and tiny (see `roles.js`), so per-IP tracking is sufficient — per-username tracking would add nothing.
 
 **It queues; it does not lock out.** This is the central design decision, and it exists because of a specific failure mode. With exactly one account, *any* throttle that refuses an attempt also refuses the real operator: a third party who never guesses the password correctly can still make valid credentials come back as an error, just by failing a few times from the same apparent IP. Two earlier versions of this module both had that property — first a flat 5-minute hard lockout, then a shorter exponential one — differing only in how long the operator stayed shut out.
 
@@ -242,11 +276,13 @@ Rate limiting survives precisely because slots are *reserved*, not merely measur
 
 ### `activeSessions.js` — Concurrent session cap
 
-Tracks which sessions are currently logged in and caps how many may exist at once (`SPHURANA_MAX_SESSIONS`, default 10).
+Tracks which sessions are currently logged in and caps how many may exist at once, **per account** (`SPHURANA_MAX_SESSIONS`, default 10).
 
 **Why this matters**: there is one shared credential, and nothing previously limited how many sessions it could create — 120 logins produced 120 live sessions, all accepted. That matters twice over. It is the multiplier that turns a *per-session* connection cap into no cap at all (see `connectionStore.js` below), and `express-session`'s `MemoryStore` — which this app uses, and which is explicitly documented as leaking rather than being production-grade — grows alongside it. Capping concurrent sessions bounds both, and is what makes `MemoryStore` defensible here: its documented failure mode is unbounded growth, and this removes the "unbounded" part. A real session store would still be the right call if Sphurana ever ran multi-process, since `MemoryStore` is per-process.
 
-**It evicts, rather than refusing.** Refusing a *new* login at the cap would lock the real operator out of a fresh browser until old sessions aged out on their own — the same "a throttle that denies the only account" shape that `loginLockout.js` exists to avoid. Instead the stalest session is evicted, which can only ever log out an older session belonging to whoever already holds the credential. Eviction runs the same teardown as `/logout`: stop the log stream first (it holds a checked-out client, and `pool.end()` would otherwise hang waiting on it), then close the session's pools, then destroy the stored session so its cookie stops working.
+**It evicts, rather than refusing.** Refusing a *new* login at the cap would lock the real operator out of a fresh browser until old sessions aged out on their own — the same "a throttle that denies the only account" shape that `loginLockout.js` exists to avoid. Instead the stalest session is evicted, which can only ever log out an older session belonging to the same account.
+
+**The cap is per role, not one shared pool.** With a single credential a shared pool was harmless — evicting always logged out the same person. With a developer and an application engineer they're two different people, and a shared pool would mean the developer opening enough tabs silently signs the application engineer out mid-task, and vice versa: one person's browsing habits terminating another's session, for no reason either could see. Separate pools mean each account's limit is its own business. The total is still bounded (roles x cap), and `connectionStore.js`'s global backend cap is what actually protects Postgres either way. Eviction runs the same teardown as `/logout`: stop the log stream first (it holds a checked-out client, and `pool.end()` would otherwise hang waiting on it), then close the session's pools, then destroy the stored session so its cookie stops working.
 
 ### `connectionStore.js` — Connection caps
 

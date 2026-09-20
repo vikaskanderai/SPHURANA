@@ -15,8 +15,11 @@ export function LoginScreen({ onSuccess }) {
     if (!user.trim() || !pwd.trim()) { setErr("Enter your username and password to continue."); return; }
     setErr(""); setBusy(true);
     try {
-      await api.post("/auth/login", { username: user, password: pwd });
-      onSuccess();
+      // The response carries the role and granted screens, so the app can
+      // render the right sidebar immediately instead of waiting on a
+      // follow-up /auth/me.
+      const me = await api.post("/auth/login", { username: user, password: pwd });
+      onSuccess(me);
     } catch (e) {
       setErr(e.message);
     } finally {
@@ -36,7 +39,7 @@ export function LoginScreen({ onSuccess }) {
             <label className={labelCls}>Username</label>
             <div className="relative">
               <User size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
-              <input className={`${inputCls} pl-9`} placeholder="vikas" value={user} autoComplete="username"
+              <input className={`${inputCls} pl-9`} placeholder="Username" value={user} autoComplete="username"
                 onChange={e => setUser(e.target.value)} onKeyDown={e => e.key === "Enter" && submit()} />
             </div>
           </div>

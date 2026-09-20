@@ -28,8 +28,8 @@ function buildApp() {
 
 describe("login lockout keying — fix verification (was: shared IP behind the dev proxy)", () => {
   beforeEach(() => {
-    process.env.SPHURANA_USER = "admin";
-    process.env.SPHURANA_PASSWORD = "correct-horse";
+    process.env.SPHURANA_DEV_PASSWORD = "correct-horse";
+    process.env.SPHURANA_APP_PASSWORD = "app-secret";
     resetLockout();
   });
 
@@ -42,7 +42,7 @@ describe("login lockout keying — fix verification (was: shared IP behind the d
     for (let i = 0; i < 4; i++) {
       await request(app).post("/api/auth/login")
         .set("X-Forwarded-For", "10.0.0.11")
-        .send({ username: "admin", password: "wrong" });
+        .send({ username: "Sphurana_dev", password: "wrong" });
     }
 
     // "Client B" — a different real LAN machine, correct credentials, has
@@ -50,7 +50,7 @@ describe("login lockout keying — fix verification (was: shared IP behind the d
     const started = Date.now();
     const clientB = await request(app).post("/api/auth/login")
       .set("X-Forwarded-For", "10.0.0.22")
-      .send({ username: "admin", password: "correct-horse" });
+      .send({ username: "Sphurana_dev", password: "correct-horse" });
 
     // Before the fix this was 429 (locked out) — every request looked like
     // it came from the same place (Express ignored X-Forwarded-For with no
@@ -65,17 +65,17 @@ describe("login lockout keying — fix verification (was: shared IP behind the d
     // queued, not refused, so its correct password is still honored.
     const clientA = await request(app).post("/api/auth/login")
       .set("X-Forwarded-For", "10.0.0.11")
-      .send({ username: "admin", password: "correct-horse" });
+      .send({ username: "Sphurana_dev", password: "correct-horse" });
     expect(clientA.status).toBe(200);
   }, 20000);
 
   it("still throttles a client that provides no X-Forwarded-For at all, keyed on its own (loopback, in this test) address", async () => {
     const app = buildApp();
     for (let i = 0; i < 4; i++) {
-      await request(app).post("/api/auth/login").send({ username: "admin", password: "wrong" });
+      await request(app).post("/api/auth/login").send({ username: "Sphurana_dev", password: "wrong" });
     }
     const started = Date.now();
-    const res = await request(app).post("/api/auth/login").send({ username: "admin", password: "correct-horse" });
+    const res = await request(app).post("/api/auth/login").send({ username: "Sphurana_dev", password: "correct-horse" });
     // Queued (it waited), but still evaluated and accepted.
     expect(res.status).toBe(200);
     expect(Date.now() - started).toBeGreaterThanOrEqual(900);

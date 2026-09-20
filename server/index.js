@@ -1,7 +1,8 @@
 import "dotenv/config";
 import express from "express";
 import session from "express-session";
-import { authRouter, requireAuth } from "./routes/auth.js";
+import { authRouter, requireAnyScreen, requireScreen, requireDeveloper } from "./routes/auth.js";
+import { accessControlRouter } from "./routes/accessControl.js";
 import { dbRouter } from "./routes/db.js";
 import { activityRouter } from "./routes/activity.js";
 import { logStreamRouter } from "./routes/logStream.js";
@@ -11,6 +12,7 @@ import { diffRouter } from "./routes/schemaDiff.js";
 import { startLogStreamWatchdog } from "./logStreamWatchdog.js";
 import { startConnectionPoolWatchdog } from "./connectionPoolWatchdog.js";
 import { requireEnvOrExit } from "./requireEnv.js";
+import { apiPort } from "../devPorts.js";
 
 requireEnvOrExit();
 
@@ -39,17 +41,33 @@ app.use(session({
 }));
 
 app.use("/api/auth", authRouter);
-app.use("/api/db", requireAuth, dbRouter);
-app.use("/api/activity", requireAuth, activityRouter);
-app.use("/api/logstream", requireAuth, logStreamRouter);
-app.use("/api/network/scan", requireAuth, networkScanRouter);
-app.use("/api/schema", requireAuth, schemaRouter);
-app.use("/api/diff", requireAuth, diffRouter);
+
+// Connecting to a database — and scanning the network to find one — is a
+// prerequisite for every screen, so neither can be gated on a *specific*
+// screen without breaking whichever other screen an account was granted.
+// They're still gated: requireAnyScreen refuses an account granted nothing
+// at all, which would otherwise be able to sweep the LAN and enumerate every
+// database on whatever it connected to despite the UI telling it (and the
+// developer configuring it) that it had no access to anything.
+app.use("/api/db", requireAnyScreen, dbRouter);
+app.use("/api/network/scan", requireAnyScreen, networkScanRouter);
+
+// Feature routes are gated on the screen they belong to. This is where
+// access is actually enforced: the sidebar only decides what's easy to
+// click, and an Application Engineer can call any of these directly.
+app.use("/api/activity", requireScreen("activity"), activityRouter);
+app.use("/api/logstream", requireScreen("querylog"), logStreamRouter);
+app.use("/api/schema", requireScreen("scriptgen"), schemaRouter);
+app.use("/api/diff", requireScreen("diff"), diffRouter);
+
+// Who may see what is itself developer-only, both to read and to change.
+app.use("/api/access", requireDeveloper, accessControlRouter);
 
 startLogStreamWatchdog();
 startConnectionPoolWatchdog(sessionStore);
 
-const port = process.env.API_PORT || 4000;
+// Shared with vite.config.js's proxy target so the two can't disagree.
+const port = apiPort();
 app.listen(port, () => {
   console.log(`Sphurana backend listening on http://localhost:${port}`);
 });

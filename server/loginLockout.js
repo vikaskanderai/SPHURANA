@@ -1,7 +1,7 @@
 // In-memory brute-force protection for /api/auth/login. Deliberately simple
 // (no new dependency) to match the rest of this codebase's small,
 // purpose-built modules — tracked per client IP since there's only ever one
-// real account (SPHURANA_USER), so per-username tracking wouldn't add anything.
+// account set (see server/roles.js), so per-username tracking adds nothing.
 //
 // There is exactly one account, so ANY throttle that *refuses* an attempt
 // also refuses the real operator: a third party who never needs to guess the

@@ -1,5 +1,6 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import { webPort, apiPort } from "./devPorts.js";
 
 export default defineConfig({
   plugins: [react()],
@@ -11,10 +12,12 @@ export default defineConfig({
     // network, not just this machine. Run it behind a firewall/VPN, not on
     // an open or untrusted network.
     host: true,
-    port: 5173,
+    // Not hardcoded, so a second instance can run alongside one that already
+    // holds 5173 — see devPorts.js. Still 5173 by default.
+    port: webPort(),
     proxy: {
       "/api": {
-        target: "http://localhost:4000",
+        target: `http://localhost:${apiPort()}`,
         changeOrigin: true,
         // Without this, every client on the LAN looks identical to Express
         // (all proxied requests arrive from Vite's own loopback connection),

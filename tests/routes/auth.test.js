@@ -43,8 +43,8 @@ describe("auth routes", () => {
   const ORIGINAL_ENV = { ...process.env };
 
   beforeEach(() => {
-    process.env.SPHURANA_USER = "admin";
-    process.env.SPHURANA_PASSWORD = "correct-horse";
+    process.env.SPHURANA_DEV_PASSWORD = "correct-horse";
+    process.env.SPHURANA_APP_PASSWORD = "app-secret";
     mockCloseAllConnections.mockClear();
     mockGetLogStream.mockClear().mockReturnValue(null);
     mockStopInternal.mockClear();
@@ -58,14 +58,14 @@ describe("auth routes", () => {
 
   it("POST /login rejects a request missing username or password with 400", async () => {
     const app = buildApp();
-    const res = await request(app).post("/api/auth/login").send({ username: "admin" });
+    const res = await request(app).post("/api/auth/login").send({ username: "Sphurana_dev" });
     expect(res.status).toBe(400);
     expect(res.body.error).toMatch(/required/i);
   });
 
   it("POST /login rejects wrong credentials with 401 and a generic error (no username enumeration)", async () => {
     const app = buildApp();
-    const res = await request(app).post("/api/auth/login").send({ username: "admin", password: "wrong" });
+    const res = await request(app).post("/api/auth/login").send({ username: "Sphurana_dev", password: "wrong" });
     expect(res.status).toBe(401);
     expect(res.body.error).toBe("Invalid username or password.");
   });
@@ -73,7 +73,7 @@ describe("auth routes", () => {
   it("POST /login rejects a correct username with wrong password the same as an unknown username (401, same message)", async () => {
     const app = buildApp();
     const badUser = await request(app).post("/api/auth/login").send({ username: "nobody", password: "correct-horse" });
-    const badPass = await request(app).post("/api/auth/login").send({ username: "admin", password: "nope" });
+    const badPass = await request(app).post("/api/auth/login").send({ username: "Sphurana_dev", password: "nope" });
     expect(badUser.status).toBe(401);
     expect(badPass.status).toBe(401);
     expect(badUser.body.error).toBe(badPass.body.error);
@@ -81,9 +81,15 @@ describe("auth routes", () => {
 
   it("POST /login succeeds with correct credentials and sets a session cookie", async () => {
     const app = buildApp();
-    const res = await request(app).post("/api/auth/login").send({ username: "admin", password: "correct-horse" });
+    const res = await request(app).post("/api/auth/login").send({ username: "Sphurana_dev", password: "correct-horse" });
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ ok: true, user: "admin" });
+    expect(res.body).toEqual({
+      ok: true,
+      user: "Sphurana_dev",
+      role: "developer",
+      isDeveloper: true,
+      screens: expect.arrayContaining(["activity", "querylog", "scriptgen", "diff"]),
+    });
     expect(res.headers["set-cookie"]).toBeDefined();
   });
 
@@ -96,9 +102,9 @@ describe("auth routes", () => {
   it("GET /me reports authenticated:true after a successful login, using the same session cookie", async () => {
     const app = buildApp();
     const agent = request.agent(app);
-    await agent.post("/api/auth/login").send({ username: "admin", password: "correct-horse" });
+    await agent.post("/api/auth/login").send({ username: "Sphurana_dev", password: "correct-horse" });
     const res = await agent.get("/api/auth/me");
-    expect(res.body).toEqual({ authenticated: true, user: "admin" });
+    expect(res.body).toMatchObject({ authenticated: true, user: "Sphurana_dev", role: "developer" });
   });
 
   it("requireAuth blocks an unauthenticated request to a protected route with 401", async () => {
@@ -111,7 +117,7 @@ describe("auth routes", () => {
   it("requireAuth allows an authenticated request through", async () => {
     const app = buildApp();
     const agent = request.agent(app);
-    await agent.post("/api/auth/login").send({ username: "admin", password: "correct-horse" });
+    await agent.post("/api/auth/login").send({ username: "Sphurana_dev", password: "correct-horse" });
     const res = await agent.get("/api/protected");
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ secret: 42 });
@@ -120,7 +126,7 @@ describe("auth routes", () => {
   it("POST /logout tears down connections and destroys the session (subsequent /me is unauthenticated)", async () => {
     const app = buildApp();
     const agent = request.agent(app);
-    await agent.post("/api/auth/login").send({ username: "admin", password: "correct-horse" });
+    await agent.post("/api/auth/login").send({ username: "Sphurana_dev", password: "correct-horse" });
 
     const logoutRes = await agent.post("/api/auth/logout");
     expect(logoutRes.status).toBe(200);
@@ -136,7 +142,7 @@ describe("auth routes", () => {
     mockGetLogStream.mockReturnValue(fakeStream);
     const app = buildApp();
     const agent = request.agent(app);
-    await agent.post("/api/auth/login").send({ username: "admin", password: "correct-horse" });
+    await agent.post("/api/auth/login").send({ username: "Sphurana_dev", password: "correct-horse" });
     await agent.post("/api/auth/logout");
     expect(mockStopInternal).toHaveBeenCalledWith(expect.any(String), fakeStream);
   });
@@ -161,7 +167,7 @@ describe("auth routes", () => {
       const app = buildApp();
       const started = Date.now();
       for (let i = 0; i < 4; i++) {
-        const res = await request(app).post("/api/auth/login").send({ username: "admin", password: "wrong" });
+        const res = await request(app).post("/api/auth/login").send({ username: "Sphurana_dev", password: "wrong" });
         expect(res.status).toBe(401);
       }
       expect(Date.now() - started).toBeLessThan(1000);
@@ -176,17 +182,17 @@ describe("auth routes", () => {
         await request(app)
           .post("/api/auth/login")
           .set("X-Forwarded-For", "10.0.0.99")
-          .send({ username: "admin", password: "wrong" });
+          .send({ username: "Sphurana_dev", password: "wrong" });
       }
 
       const started = Date.now();
       const operator = await request(app)
         .post("/api/auth/login")
         .set("X-Forwarded-For", "10.0.0.99")
-        .send({ username: "admin", password: "correct-horse" });
+        .send({ username: "Sphurana_dev", password: "correct-horse" });
 
       expect(operator.status).toBe(200);
-      expect(operator.body).toMatchObject({ ok: true, user: "admin" });
+      expect(operator.body).toMatchObject({ ok: true, user: "Sphurana_dev" });
       // ...and it genuinely waited its turn rather than skipping the queue,
       // which is what keeps this from just being "the throttle was removed".
       expect(Date.now() - started).toBeGreaterThanOrEqual(900);
@@ -195,10 +201,10 @@ describe("auth routes", () => {
     it("a request that's missing credentials (400) never claims a queue slot", async () => {
       const app = buildApp();
       for (let i = 0; i < 10; i++) {
-        await request(app).post("/api/auth/login").send({ username: "admin" }); // missing password -> 400
+        await request(app).post("/api/auth/login").send({ username: "Sphurana_dev" }); // missing password -> 400
       }
       const started = Date.now();
-      const res = await request(app).post("/api/auth/login").send({ username: "admin", password: "correct-horse" });
+      const res = await request(app).post("/api/auth/login").send({ username: "Sphurana_dev", password: "correct-horse" });
       expect(res.status).toBe(200);
       expect(Date.now() - started).toBeLessThan(1000); // no waiting: those 400s bought no penalty
     });
@@ -206,9 +212,9 @@ describe("auth routes", () => {
     it("a successful login resets the failure count", async () => {
       const app = buildApp();
       for (let i = 0; i < 3; i++) {
-        await request(app).post("/api/auth/login").send({ username: "admin", password: "wrong" });
+        await request(app).post("/api/auth/login").send({ username: "Sphurana_dev", password: "wrong" });
       }
-      const success = await request(app).post("/api/auth/login").send({ username: "admin", password: "correct-horse" });
+      const success = await request(app).post("/api/auth/login").send({ username: "Sphurana_dev", password: "correct-horse" });
       expect(success.status).toBe(200);
 
       // 3 more failures after the reset should again be within the free
@@ -216,7 +222,7 @@ describe("auth routes", () => {
       // at 0, not merely paused at 3.
       const started = Date.now();
       for (let i = 0; i < 3; i++) {
-        const res = await request(app).post("/api/auth/login").send({ username: "admin", password: "wrong" });
+        const res = await request(app).post("/api/auth/login").send({ username: "Sphurana_dev", password: "wrong" });
         expect(res.status).toBe(401);
       }
       expect(Date.now() - started).toBeLessThan(1000);
@@ -234,7 +240,7 @@ describe("auth routes", () => {
         const res = await request(app)
           .post("/api/auth/login")
           .set("X-Forwarded-For", "10.0.0.50")
-          .send({ username: "admin", password: "wrong" });
+          .send({ username: "Sphurana_dev", password: "wrong" });
         expect(res.status).toBe(401);
       }
 
@@ -242,7 +248,7 @@ describe("auth routes", () => {
       const innocentClient = await request(app)
         .post("/api/auth/login")
         .set("X-Forwarded-For", "10.0.0.51")
-        .send({ username: "admin", password: "correct-horse" });
+        .send({ username: "Sphurana_dev", password: "correct-horse" });
       expect(innocentClient.status).toBe(200);
       // Not merely "eventually allowed" — a different IP isn't queued at all.
       expect(Date.now() - started).toBeLessThan(1000);
@@ -251,9 +257,9 @@ describe("auth routes", () => {
     it("falls back to the raw connection address when no X-Forwarded-For is present, and still evaluates a correct password", async () => {
       const app = buildApp();
       for (let i = 0; i < 4; i++) {
-        await request(app).post("/api/auth/login").send({ username: "admin", password: "wrong" });
+        await request(app).post("/api/auth/login").send({ username: "Sphurana_dev", password: "wrong" });
       }
-      const res = await request(app).post("/api/auth/login").send({ username: "admin", password: "correct-horse" });
+      const res = await request(app).post("/api/auth/login").send({ username: "Sphurana_dev", password: "correct-horse" });
       expect(res.status).toBe(200);
     }, 20000);
   });
@@ -266,7 +272,7 @@ describe("auth routes", () => {
     it("keeps accepting logins past the cap — it evicts the stalest session instead of refusing the newest", async () => {
       const app = buildApp();
       for (let i = 0; i < MAX_CONCURRENT_SESSIONS + 5; i++) {
-        const res = await request(app).post("/api/auth/login").send({ username: "admin", password: "correct-horse" });
+        const res = await request(app).post("/api/auth/login").send({ username: "Sphurana_dev", password: "correct-horse" });
         expect(res.status).toBe(200);
       }
       expect(activeSessionCount()).toBe(MAX_CONCURRENT_SESSIONS);
@@ -275,7 +281,7 @@ describe("auth routes", () => {
     it("tears the evicted session's database connections down, not just its bookkeeping", async () => {
       const app = buildApp();
       for (let i = 0; i < MAX_CONCURRENT_SESSIONS + 1; i++) {
-        await request(app).post("/api/auth/login").send({ username: "admin", password: "correct-horse" });
+        await request(app).post("/api/auth/login").send({ username: "Sphurana_dev", password: "correct-horse" });
       }
       // The eviction has to release the evicted session's pools — leaving them
       // open is exactly the leak the cap exists to prevent.
@@ -286,7 +292,7 @@ describe("auth routes", () => {
       mockGetLogStream.mockReturnValue({ status: "active", client: {} });
       const app = buildApp();
       for (let i = 0; i < MAX_CONCURRENT_SESSIONS + 1; i++) {
-        await request(app).post("/api/auth/login").send({ username: "admin", password: "correct-horse" });
+        await request(app).post("/api/auth/login").send({ username: "Sphurana_dev", password: "correct-horse" });
       }
       expect(mockStopInternal).toHaveBeenCalled();
       const stopOrder = mockStopInternal.mock.invocationCallOrder[0];
@@ -299,7 +305,7 @@ describe("auth routes", () => {
       const agents = [];
       for (let i = 0; i < MAX_CONCURRENT_SESSIONS + 1; i++) {
         const agent = request.agent(app);
-        await agent.post("/api/auth/login").send({ username: "admin", password: "correct-horse" });
+        await agent.post("/api/auth/login").send({ username: "Sphurana_dev", password: "correct-horse" });
         agents.push(agent);
       }
       const oldest = await agents[0].get("/api/auth/me");

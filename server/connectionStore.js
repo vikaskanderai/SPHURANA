@@ -1,3 +1,5 @@
+import { boundedInt } from "./envNumbers.js";
+
 // Live pg.Pool objects can't be stored in the session store (they're not serializable),
 // so they live here in memory, keyed by session id, and are torn down on disconnect/logout.
 const store = new Map();
@@ -28,7 +30,16 @@ export const MAX_CONNECTIONS_PER_SESSION = 10;
 // default leaves plenty of headroom under a stock max_connections of 100
 // while still allowing several concurrent operators; SPHURANA_MAX_BACKENDS
 // tunes it for a server configured lower (or much higher).
-export const MAX_TOTAL_BACKENDS = Number(process.env.SPHURANA_MAX_BACKENDS) || 40;
+// Validated rather than `Number(...) || 40` — same reasoning as
+// SPHURANA_MAX_SESSIONS (see server/envNumbers.js). A 0 here would silently
+// become 40, and a negative one would refuse every connection with an error
+// blaming the cap rather than the setting.
+export const MAX_TOTAL_BACKENDS = boundedInt(process.env.SPHURANA_MAX_BACKENDS, {
+  name: "SPHURANA_MAX_BACKENDS",
+  min: 1,
+  max: 10000,
+  fallback: 40,
+}).value;
 
 export class ConnectionLimitError extends Error {}
 
