@@ -3,3 +3,5 @@ dist
 .env
 sphurana-access.json
 .env.backup-*
+deploy/vendor
+deploy/dist
