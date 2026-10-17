@@ -1,152 +1,122 @@
-# Installing Sphurana at a customer site
+# Installing Sphurana
 
-**You need:** the bundle file you were given, and Administrator / root access on
-the customer's server. You do **not** need internet access.
-
-Everything is automatic. The installer checks the machine first and tells you
-exactly what is wrong if it cannot continue. It changes nothing until every
-check passes.
+**You need:** the file you were given, and Administrator access on the
+customer's server. No internet needed.
 
 ---
 
-## Linux
+# Windows
+
+### 1. Right-click the ZIP file and choose **Extract All**
+
+### 2. Open the folder and double-click **CHECK-FIRST.cmd**
+
+Click **Yes** when Windows asks for permission. This checks the machine and
+changes nothing. If Windows shows a blue "Windows protected your PC" box,
+click **More info**, then **Run anyway**.
+
+Wait for the last line:
+
+- **"This machine is ready to install Sphurana"** → go to step 3.
+- Anything marked **[FAIL]** → each line tells you what to fix. Fix it and
+  double-click CHECK-FIRST.cmd again.
+
+### 3. Double-click **INSTALL.cmd**
+
+Click **Yes** for permission. Then press **Enter** twice — once for the server
+address, once to skip the certificate.
+
+Wait for the green box. Done.
+
+---
+
+# Linux
+
+### 1. Extract and run
 
 ```
 tar -xzf sphurana-*-linux.tar.gz
 cd sphurana-*/
-sudo ./deploy/install.sh
+./CHECK-FIRST.sh
 ```
 
-## Windows
-
-Right-click PowerShell, choose **Run as Administrator**, then:
+Enter the machine's password if asked. Then, if it says the machine is ready:
 
 ```
-Expand-Archive sphurana-*-windows.zip -DestinationPath C:\Temp
-cd C:\Temp\sphurana-*
-.\deploy\install.ps1
+./INSTALL.sh
 ```
+
+Press **Enter** twice when asked.
 
 ---
 
-## What it asks you
+# When it finishes
 
-Only two things, and you can press Enter for both.
+The green box shows the web address and the sign-in details. Do these four
+things before you leave:
 
-| Question | What to enter |
-|---|---|
-| Server address | The hostname or IP the customer will type into their browser. If unsure, press Enter to accept the machine's own name. |
-| Certificate file | Press Enter to skip, unless the customer handed you a certificate file. |
-
-## The sign-in details
-
-These are the same at every site. You do not set them and you are not asked
-for them — the installer configures them for you.
-
-| Account | Password | What it can do |
-|---|---|---|
-| `Sphurana_dev` | `sphurana@admin007` | Everything, including granting access to the other account |
-| `Sphurana_app` | `sphurana@987` | Only the screens `Sphurana_dev` has ticked |
-
-The installer prints these again at the end, so you do not need to memorise
-them.
-
-If a customer asks for their own passwords, edit the settings file named in
-the installer's output and restart the service — the commands are printed in
-the summary.
-
-## When it finishes
-
-It prints a green box with the address and tells you what to do next. Do those
-four things before you leave site. The important one:
-
-> **Sign in as `Sphurana_dev`, open Access Control, and tick the screens
-> `Sphurana_app` is allowed to see.**
-
-Until you do that, the `Sphurana_app` account can log in but sees nothing at
-all. That is deliberate, not a fault.
+1. **Open the address** in a browser. It shows a certificate warning — click
+   **Advanced**, then continue. This is normal, not a fault.
+2. **Sign in** with the details in the green box.
+3. **Open Access Control** and tick the screens the `Sphurana_app` account
+   should see. *Until you do this, that account sees nothing at all.*
+4. **Connect to the customer's database** once, to check it works.
 
 ---
 
-## If something goes wrong
+# Things people ask
 
-**The installer stopped and printed `[FAIL]` lines.** Each one tells you the
-fix. Do those, then run the installer again. It is safe to run as many times
-as you like.
+**Does this break IIS or the other websites on this machine?**
+No. Sphurana uses its own port (8443) and its own service. It never touches
+IIS, its websites, its settings, or ports 80 and 443.
 
-**You want to check a machine before committing to an install:**
+**Why is there a port number in the address?**
+Because ports 80 and 443 belong to IIS. Sphurana's address always ends in
+`:8443` — the installer prints the full address.
 
-```
-sudo ./deploy/install.sh --check
-```
+**It says Node.js is missing and there is no internet.**
+Install Node.js 22 (or newer) on the machine, then run INSTALL again. That is
+the only thing the bundle cannot install by itself.
 
-```
-.\deploy\install.ps1 -Check
-```
+**Can I run INSTALL again?**
+Yes, as many times as you like. It upgrades in place and keeps the existing
+settings.
 
-That runs every check and changes nothing at all.
+**How do I remove it?**
 
-**The install finished but a check failed.** Send the Sphurana team the log
-file named at the bottom of the output, plus:
-
-```
-journalctl -u sphurana -n 50 --no-pager
-```
+Windows — in an Administrator PowerShell, in the extracted folder:
 
 ```
-Get-Content C:\ProgramData\Sphurana\logs\Sphurana.err.log -Tail 50
+powershell -ExecutionPolicy Bypass -File .\deploy\install.ps1 -Uninstall
 ```
 
-**You need to remove it:**
+Linux:
 
 ```
 sudo ./deploy/install.sh --uninstall
 ```
 
+---
+
+# If something is wrong
+
+Send the Sphurana team the log file named at the bottom of the installer
+output, plus:
+
+Windows:
+
 ```
-.\deploy\install.ps1 -Uninstall
+Get-Content C:\ProgramData\Sphurana\logs\Sphurana.err.log -Tail 50
+```
+
+Linux:
+
+```
+journalctl -u sphurana -n 50 --no-pager
 ```
 
 ---
 
-## Two things to tell the customer
-
-**1. The browser will warn about the certificate.** Unless the customer gave
-you a real certificate, the first visit shows a security warning. Click
-Advanced, then continue. This is expected and does not mean the install failed.
-
-**2. Restarting the server while someone is using the Query Log screen leaves
-their database logging every single statement.** It does not stop on its own
-and it will fill their disk. If that happens:
-
-```
-cd /opt/sphurana && sudo -u sphurana npm run cleanup
-```
-
-```
-cd C:\Sphurana; npm run cleanup
-```
-
-It asks for the database connection details and resets the logging settings.
-
----
-
-## For repeat installs (same settings at several sites)
-
-Copy `deploy/answers.example.conf`, fill it in, and run:
-
-```
-sudo ./deploy/install.sh --answers site.conf --unattended
-```
-
-```
-.\deploy\install.ps1 -Answers site.conf -Unattended
-```
-
-The file contains passwords — delete it from the customer's machine afterwards.
-
----
-
-*For the Sphurana team: `deploy/bundle.sh` builds these bundles. Full
-background on how the deployment is put together is in
-[DEPLOYMENT.md](../DEPLOYMENT.md).*
+*Sphurana team: `deploy/bundle.sh` builds these bundles.
+`deploy/answers.example.conf` covers unattended installs for repeat sites.
+Background on the deployment design is in [DEPLOYMENT.md](../DEPLOYMENT.md).*

@@ -48,6 +48,10 @@ $CertDir        = Join-Path $StateDir "certs"
 $EnvFile        = Join-Path $InstallDir ".env"
 $AccessConfig   = Join-Path $StateDir "access.json"
 $ApiPort        = 4000
+# Sphurana serves on its own port and NEVER takes 80 or 443. Those belong to
+# IIS (or whatever else the customer already runs here), which must keep
+# working untouched - so IIS is never stopped, reconfigured, or even read.
+$HttpsPort      = 8443
 $NodeMinMajor   = 22
 
 # Shipped credentials. The field engineer is never asked for these and never
@@ -202,16 +206,18 @@ function Invoke-Preflight {
 
     # --- Node
     $nmaj = Get-NodeMajor
-    if ($nmaj -eq 0) {
-        if ($script:Online) { Add-PreflightWarn "Node.js is not installed." "The installer will install Node.js $NodeMinMajor." }
-        else { Add-PreflightError "Node.js is not installed and there is no internet access to fetch it." `
-                 "Install Node.js $NodeMinMajor or newer on this machine first, then run this script again." }
-    } elseif ($nmaj -lt $NodeMinMajor) {
-        if ($script:Online) { Add-PreflightWarn "Node.js $nmaj is too old (need $NodeMinMajor+)." "The installer will upgrade it." }
-        else { Add-PreflightError "Node.js $nmaj is too old (need $NodeMinMajor+) and there is no internet access to upgrade it." `
-                 "Upgrade Node.js on this machine first, then run this script again." }
-    } else {
+    $bundledNode = Test-Path (Join-Path $ScriptDir "vendor\node-x64.msi")
+    if ($nmaj -ge $NodeMinMajor) {
         Write-Ok "Node.js $nmaj"
+    } elseif ($bundledNode) {
+        $what = if ($nmaj -eq 0) { "is not installed" } else { "$nmaj is too old (need $NodeMinMajor+)" }
+        Add-PreflightWarn "Node.js $what." "The installer will install it from the bundle - no internet needed."
+    } elseif ($script:Online) {
+        $what = if ($nmaj -eq 0) { "is not installed" } else { "$nmaj is too old (need $NodeMinMajor+)" }
+        Add-PreflightWarn "Node.js $what." "The installer will download and install it."
+    } else {
+        Add-PreflightError "Node.js is missing or too old, it is not in this bundle, and there is no internet access." `
+            "Install Node.js $NodeMinMajor or newer on this machine first, then run this script again."
     }
 
     # --- service wrapper and proxy: bundled, or downloaded when online
@@ -253,14 +259,20 @@ function Invoke-Preflight {
     $proxyRunning = $null -ne (Get-Service -Name $ProxyService -ErrorAction SilentlyContinue |
                                Where-Object { $_.Status -eq 'Running' })
 
-    # Both ports matter: the web server also listens on 80 to redirect people
-    # who type the address without "https://", and it refuses to start at all
-    # if either port is taken.
-    foreach ($p in @(80, 443)) {
-        if ((Test-PortInUse $p) -and (-not $proxyRunning)) {
-            Add-PreflightError "Something else is already using port $p (usually IIS or 'World Wide Web Publishing Service')." `
-                "Find it with: Get-Process -Id (Get-NetTCPConnection -LocalPort $p).OwningProcess  - then stop and disable it, or install Sphurana on a different machine."
-        }
+    if ((Test-PortInUse $HttpsPort) -and (-not $proxyRunning)) {
+        Add-PreflightError "Something else is already using port $HttpsPort." `
+            "Find it with: Get-Process -Id (Get-NetTCPConnection -LocalPort $HttpsPort).OwningProcess  - then stop it, or put HTTPS_PORT=<other port> in an answers file."
+    }
+
+    # Ports 80 and 443 are deliberately NOT checked. IIS is extremely common on
+    # these machines and is essential to the other applications hosted there,
+    # so Sphurana stays entirely out of its way: its own port, its own service,
+    # no IIS modules, no IIS configuration changes.
+    $iis = Get-Service -Name W3SVC -ErrorAction SilentlyContinue
+    if ($iis) {
+        Write-Ok "IIS is installed here - Sphurana will not touch it (it uses port $HttpsPort)"
+    } elseif ((Test-PortInUse 80) -or (Test-PortInUse 443)) {
+        Write-Ok "Another web server is using ports 80/443 - Sphurana will not touch it"
     }
     if ((Test-PortInUse $ApiPort) -and (-not $sphuranaRunning)) {
         Add-PreflightError "Something else is already using port $ApiPort." `
@@ -337,6 +349,7 @@ function Import-Answers {
             'TLS_CERT'     { $Answer.TlsCert     = $value }
             'TLS_KEY'      { $Answer.TlsKey      = $value }
             'MAX_BACKENDS' { $Answer.MaxBackends = $value }
+            'HTTPS_PORT'   { $script:HttpsPort   = [int]$value }
         }
     }
 }
@@ -394,12 +407,20 @@ function Install-NodeIfNeeded {
     if ((Get-NodeMajor) -ge $NodeMinMajor) { Write-Ok "Node.js $(Get-NodeMajor) already installed"; return }
 
     Write-Step "Installing Node.js $NodeMinMajor"
-    $index = Invoke-RestMethod -Uri "https://nodejs.org/dist/index.json" -TimeoutSec 30
-    $rel = $index | Where-Object { $_.version -like "v$NodeMinMajor.*" } | Select-Object -First 1
-    if (-not $rel) { Stop-Install "Could not find a Node.js $NodeMinMajor release to download." "Install Node.js $NodeMinMajor manually, then run this script again." }
 
-    $msi = Join-Path $env:TEMP "node-$($rel.version)-x64.msi"
-    Invoke-WebRequest -Uri "https://nodejs.org/dist/$($rel.version)/node-$($rel.version)-x64.msi" -OutFile $msi -UseBasicParsing
+    # The bundled installer first: that is what makes an offline site work.
+    $msi = Join-Path $ScriptDir "vendor\node-x64.msi"
+    if (Test-Path $msi) {
+        Write-Host "  Using the copy in this bundle (no internet needed)..."
+    } else {
+        $index = Invoke-RestMethod -Uri "https://nodejs.org/dist/index.json" -TimeoutSec 30
+        $rel = $index | Where-Object { $_.version -like "v$NodeMinMajor.*" } | Select-Object -First 1
+        if (-not $rel) { Stop-Install "Could not find a Node.js $NodeMinMajor release to download." "Install Node.js $NodeMinMajor manually, then run this script again." }
+        $msi = Join-Path $env:TEMP "node-$($rel.version)-x64.msi"
+        Write-Host "  Downloading Node.js $($rel.version)..."
+        Invoke-WebRequest -Uri "https://nodejs.org/dist/$($rel.version)/node-$($rel.version)-x64.msi" -OutFile $msi -UseBasicParsing
+    }
+
     $p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -Wait -PassThru
     if ($p.ExitCode -ne 0) { Stop-Install "Node.js installer failed (exit code $($p.ExitCode))." "Install Node.js $NodeMinMajor manually, then run this script again." }
 
@@ -437,7 +458,8 @@ function New-Folders {
 
 function Copy-Application {
     Write-Step "Copying application files"
-    $exclude = @(".git", "deploy", ".env")
+    $exclude = @(".git", "deploy", ".env",
+                 "INSTALL.cmd", "CHECK-FIRST.cmd", "READ-ME-FIRST.txt")
     Get-ChildItem -Path $PayloadDir -Force |
         Where-Object { $exclude -notcontains $_.Name } |
         ForEach-Object { Copy-Item $_.FullName -Destination $InstallDir -Recurse -Force }
@@ -482,6 +504,11 @@ SESSION_SECRET=$secret
 
 API_PORT=$ApiPort
 SPHURANA_MAX_BACKENDS=$($Answer.MaxBackends)
+
+# Not read by the app - recorded so anyone reading this file can see where
+# Sphurana is served. (The Windows firewall rules are removed by name on
+# uninstall, so this is informational here rather than load-bearing.)
+SPHURANA_HTTPS_PORT=$HttpsPort
 
 # Kept outside $InstallDir so reinstalling never wipes the screen grants.
 SPHURANA_ACCESS_CONFIG=$AccessConfig
@@ -555,9 +582,17 @@ function Install-Proxy {
     $caddyfile = @"
 {
     admin off
+    # Caddy would otherwise also bind port 80 to redirect http->https, which
+    # would collide with IIS.
+    auto_https disable_redirects
+    # And it would otherwise try to install its own root certificate into this
+    # machine's trust store on every start, logging an alarming ERROR when
+    # nothing is wrong. Modifying a customer's trust store is not ours to do;
+    # engineers are told to expect the browser warning instead.
+    skip_install_trust
 }
 
-$($Answer.Fqdn) {
+$($Answer.Fqdn):$HttpsPort {
 $tlsLine
 
     handle /api/* {
@@ -578,6 +613,8 @@ $tlsLine
 }
 "@
     Set-Content -Path (Join-Path $InstallDir "Caddyfile") -Value $caddyfile -Encoding UTF8
+    # Keeps Caddy from logging "input is not formatted" on every start.
+    & $caddy fmt --overwrite (Join-Path $InstallDir "Caddyfile") 2>&1 | Out-Null
 
     $proxyExe = Join-Path $InstallDir "sphurana-proxy-service.exe"
     Copy-Item (Join-Path $InstallDir "WinSW.exe") $proxyExe -Force
@@ -627,9 +664,10 @@ function Set-SystemPathForPgDump {
 
 function Set-FirewallRules {
     Write-Step "Configuring the firewall"
+    # Only Sphurana's own ports. Rules for 80/443 belong to IIS and are left
+    # exactly as they are.
     foreach ($r in @(
-        @{ Name = "Sphurana HTTPS"; Port = 443;      Action = "Allow" },
-        @{ Name = "Sphurana HTTP";  Port = 80;       Action = "Allow" },
+        @{ Name = "Sphurana HTTPS"; Port = $HttpsPort; Action = "Allow" },
         @{ Name = "Sphurana API (internal only)"; Port = $ApiPort; Action = "Block" })) {
         Get-NetFirewallRule -DisplayName $r.Name -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
         New-NetFirewallRule -DisplayName $r.Name -Direction Inbound -Protocol TCP `
@@ -637,7 +675,7 @@ function Set-FirewallRules {
     }
     # The backend binds every interface, so the Block rule above is what keeps
     # port 4000 off the network. Never replace it with an Allow.
-    Write-Ok "Opened 80/443, blocked $ApiPort from the network"
+    Write-Ok "Opened $HttpsPort, blocked $ApiPort from the network"
 }
 
 function Start-Services {
@@ -653,7 +691,34 @@ function Start-Services {
         Stop-Install "The Sphurana service did not start." `
             "Look at $LogDir\$ServiceName.err.log - the reason is almost always a bad value in $EnvFile."
     }
-    Write-Ok "Sphurana is running"
+
+    # "Running" is not "ready". The service manager reports Running as soon as
+    # the process starts, and the web server then has to generate its own
+    # certificate authority and leaf certificate before it can complete a
+    # single TLS handshake. On a fresh install that takes a few seconds, and
+    # every HTTPS request fails until it finishes - which made verification
+    # report failures on a completely healthy install.
+    # Measured on a real install: the web server starts accepting connections
+    # roughly 26ms BEFORE its certificate exists - it obtains one
+    # asynchronously. A single request fired straight after "Running" lands
+    # inside that window and fails the TLS handshake, which is exactly what
+    # reported failures on a healthy install.
+    Write-Host "  Waiting for the web server to be ready" -NoNewline
+    $ready = $false
+    for ($i = 0; $i -lt 90; $i++) {
+        try {
+            $null = Invoke-Site "/api/auth/me"
+            $ready = $true
+            break
+        } catch { Write-Host "." -NoNewline; Start-Sleep -Milliseconds 500 }
+    }
+    Write-Host ""
+    if ($ready) {
+        Write-Ok "Sphurana is running and answering"
+    } else {
+        # Not fatal here: verification runs next and says precisely what is wrong.
+        Write-Warn "The web server did not answer within 45s - the checks below will show what is wrong."
+    }
 }
 
 # ---------------------------------------------------------------- verifying
@@ -684,7 +749,7 @@ public class SphuranaCertBypass {
     [SphuranaCertBypass]::Enable()
 
     $params = @{
-        Uri             = "https://$($Answer.Fqdn)$Path"
+        Uri             = "https://$($Answer.Fqdn):$HttpsPort$Path"
         Method          = $Method
         UseBasicParsing = $true
         TimeoutSec      = 20
@@ -735,7 +800,7 @@ function Show-Summary {
     Write-Host "  $AppName is installed and working." -ForegroundColor White
     Write-Host ("=" * 70) -ForegroundColor Green
     Write-Host ""
-    Write-Host "  Address:   https://$($Answer.Fqdn)/"
+    Write-Host "  Address:   https://$($Answer.Fqdn):$HttpsPort/"
     Write-Host ""
     Write-Host "  Sign in with:"
     if ($script:DevPasswordIsDefault) {
@@ -804,7 +869,7 @@ function Invoke-Uninstall {
     }
     Write-Ok "Services removed"
 
-    foreach ($n in @("Sphurana HTTPS", "Sphurana HTTP", "Sphurana API (internal only)")) {
+    foreach ($n in @("Sphurana HTTPS", "Sphurana HTTP", "Sphurana API (internal only)")) {  # "HTTP" kept for older installs
         Get-NetFirewallRule -DisplayName $n -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
     }
     Write-Ok "Firewall rules removed"

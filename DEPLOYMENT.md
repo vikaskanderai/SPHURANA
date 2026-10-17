@@ -1,15 +1,24 @@
 # Deploying Sphurana
 
-How to run Sphurana on a real host rather than a developer laptop. For how the app works internally, see [WORKFLOW.md](WORKFLOW.md); for local development, see [README.md](README.md).
+> **You probably want the installer instead of this document.**
+> `deploy/install.sh` (Linux) and `deploy/install.ps1` (Windows) do everything
+> below automatically, check the machine first, and verify the result. See
+> [deploy/README.md](deploy/README.md) for the field procedure and
+> [deploy/bundle.sh](deploy/bundle.sh) for building the offline bundles.
+>
+> This document is the reference: what the installer actually does, why, and
+> how to do it by hand.
 
-Sphurana is an internal ops console with one shared credential and superuser-level reach into the databases it connects to. Deploy it **on a trusted network, behind a VPN or firewall** — never on a public-facing host.
+For how the app works internally, see [WORKFLOW.md](WORKFLOW.md); for local development, see [README.md](README.md).
+
+Sphurana is an internal ops console with two shared accounts and superuser-level reach into the databases it connects to. Deploy it **on a trusted network, behind a VPN or firewall** — never on a public-facing host.
 
 ## What you are deploying
 
 Two pieces, on one machine:
 
 ```
-            https://sphurana.internal          (reverse proxy — nginx/Caddy)
+     https://sphurana.internal:8443          (Caddy — its own service)
                         │
             ┌───────────┴───────────┐
             │                       │
@@ -18,29 +27,40 @@ Two pieces, on one machine:
                                             │
                                             └── outbound to Postgres
                                                 on the LAN (:5432…)
+
+     ports 80 / 443                          (left alone — IIS, Apache,
+                                              nginx, whatever is there)
 ```
+
+**Sphurana serves on port 8443, not 443.** Target machines commonly already run
+IIS hosting other applications, and those must keep working, so Sphurana takes
+its own port and never touches ports 80 or 443, the existing web server, its
+configuration, or its firewall rules. The visible cost is a port in the URL.
 
 `npm run build` produces the static bundle; the backend is a long-running Node process. **The backend does not serve the frontend** — there is no static-file middleware in [server/index.js](server/index.js). Something in front has to serve `dist/` and forward `/api` to the backend.
 
-### Four constraints to read before you start
+### Five constraints to read before you start
 
 These are properties of the current code, not preferences. Each one is load-bearing for the steps below.
 
 **1. The frontend and the API must share one origin.** [src/lib/api.js](src/lib/api.js) fetches relative paths (`/api/...`) with no configurable base URL, and relies on the default `same-origin` cookie behaviour for the session. Serving the bundle from a different host or port than the API does not work — you would need code changes for a base URL, CORS, and `credentials: "include"`.
 
-**2. The reverse proxy must run on the same host as the backend.** [server/index.js:25](server/index.js) sets `trust proxy` to `"loopback"` deliberately: `X-Forwarded-For` is honoured only from a proxy connecting over loopback, so an arbitrary client can't spoof its own IP and dodge the login throttle. The cost is that a proxy on a *different* machine is not trusted either — every client would then look like the proxy's single IP to Express, and the per-IP login queueing in [server/loginLockout.js](server/loginLockout.js) would collapse into one shared queue, where anyone's failed attempts slow down everyone's logins.
+**2. The web server must run on the same host as the backend.** [server/index.js:25](server/index.js) sets `trust proxy` to `"loopback"` deliberately: `X-Forwarded-For` is honoured only from a proxy connecting over loopback, so an arbitrary client can't spoof its own IP and dodge the login throttle. The cost is that a proxy on a *different* machine is not trusted either — every client would then look like the proxy's single IP to Express, and the per-IP login queueing in [server/loginLockout.js](server/loginLockout.js) would collapse into one shared queue, where anyone's failed attempts slow down everyone's logins.
 
 **3. Run exactly one backend process.** Sessions ([`MemoryStore`](server/index.js)), live connection pools ([connectionStore.js](server/connectionStore.js)), login throttle state ([loginLockout.js](server/loginLockout.js)), and log-stream coordination ([logStreamTargets.js](server/logStreamTargets.js)) are all in-memory, per-process singletons. No clustering, no PM2 cluster mode, no second replica behind a load balancer — a second process would have its own disjoint view of all four.
 
 **4. Stopping the process does not restore Postgres logging settings.** There are no `SIGTERM`/`SIGINT` handlers anywhere in `server/`. If the backend stops while a Query Log stream is active, the target Postgres keeps `log_min_duration_statement = 0` — logging *every statement on the whole server* — until someone resets it. This applies to a clean `systemctl stop` as much as to a crash. See [Recovering Postgres logging settings](#recovering-postgres-logging-settings) below; budget for it before your first restart, not after.
 
+**5. A `PORT` variable in the environment hijacks the API port.** [devPorts.js](devPorts.js) treats a set `PORT` as "this is a second instance" and derives the API port as `PORT + 1000`, **ignoring `API_PORT` entirely**. So a host or service manager that exports `PORT` silently moves the backend — the web server then proxies to a port nothing is listening on, and every page shows 502. Never set `PORT` in the service environment. The installers check for this and refuse.
+
 ## Host prerequisites
 
-- **Node.js 22+** (the repo is developed against v22; `node --watch` and `express@5` both assume a modern runtime)
-- **nginx** (or Caddy) on the same host
-- A **TLS certificate** for the hostname you'll serve — internal CA or Let's Encrypt, either is fine
+- **Node.js 22+** (the repo is developed against v22; `express@5` assumes a modern runtime). The installer bundles a runtime, so nothing need be preinstalled.
+- **Caddy** on the same host — a single binary, shipped inside the bundle. It is preferred over nginx here for three reasons: it is one file with no package manager involved (so offline installs work), it sets `X-Forwarded-For` and `X-Forwarded-Proto` without configuration, and it imposes no short proxy read timeout, which matters because failed logins are deliberately queued for up to 30 seconds.
+- A **TLS certificate** is optional — Caddy issues its own if you have none. Browsers then warn on first visit.
 - Outbound network reach from this host to the Postgres servers you intend to manage
 - A dedicated unprivileged system user (`sphurana` below) — the process needs no root privileges
+- `pg_dump` on the **system** PATH. Script Generator and Schema Diff shell out to it ([routes/schema.js](server/routes/schema.js), [routes/schemaDiff.js](server/routes/schemaDiff.js)); everything else works without it. On Windows, a service sees only the system PATH, never your own.
 
 ## 1. Install and build
 
@@ -78,15 +98,42 @@ openssl rand -base64 48
 
 | Variable | Required | Production guidance |
 |---|---|---|
-| `SPHURANA_DEV_PASSWORD` | yes | Password for the fixed `Sphurana_dev` account, which always sees every screen and is the only account that can change who sees what. Long and random: it is compared in plaintext against the env var and is the only thing between a LAN client and superuser database access. |
-| `SPHURANA_APP_PASSWORD` | yes | Password for the fixed `Sphurana_app` account, which sees only the screens `Sphurana_dev` has enabled. Give it a *different* password — sharing one collapses the distinction the two accounts exist to make. |
+| `SPHURANA_DEV_PASSWORD` | yes | Password for the fixed `Sphurana_dev` account, which always sees every screen and is the only account that can change who sees what. **The installers set this to a shipped default** — see the note below. |
+| `SPHURANA_APP_PASSWORD` | yes | Password for the fixed `Sphurana_app` account, which sees only the screens `Sphurana_dev` has enabled. Must differ from the one above — sharing one collapses the distinction the two accounts exist to make; the installers refuse if they match. |
 | `SPHURANA_ACCESS_CONFIG` | no | Path to the screen-access config (default `sphurana-access.json` in the working directory). Point this at persistent storage if the working directory is wiped on deploy, or the granted screens reset to none after every release. |
 | `SESSION_SECRET` | yes | Output of the command above. Changing it invalidates every existing session on restart. |
-| `API_PORT` | no (4000) | Keep the default unless something else on the host wants 4000; it is never exposed off-host. |
+| `API_PORT` | no (4000) | The backend's own port, never exposed off-host. Keep the default unless something else on the machine wants 4000. Ignored entirely if `PORT` is set — see constraint 5. |
 | `SPHURANA_MAX_BACKENDS` | no (40) | Total Postgres backends held open across *all* sessions. Set this from your target server's `max_connections` — see [Capacity](#capacity) below. |
 | `SPHURANA_MAX_SESSIONS` | no (10) | Concurrent logged-in browsers. Past this, the stalest session is evicted rather than the new login refused. |
 
-The backend refuses to start if any of the three required variables is missing ([requireEnv.js](server/requireEnv.js)) — a misconfigured deployment fails loudly at boot instead of presenting a login that can never succeed.
+The backend refuses to start if any of the three required variables is missing, or if any numeric setting is unusable ([requireEnv.js](server/requireEnv.js)) — a misconfigured deployment fails loudly at boot instead of presenting a login that can never succeed, or quietly ignoring a setting someone deliberately asked for.
+
+### The installers ship fixed passwords
+
+⚠️ `deploy/install.sh` and `deploy/install.ps1` configure the same two passwords at
+every site and never prompt for them, so that a field engineer has nothing to
+choose, type, or write down:
+
+| Account | Shipped password |
+|---|---|
+| `Sphurana_dev` | `sphurana@admin007` |
+| `Sphurana_app` | `sphurana@987` |
+
+Know what that means: **one leaked bundle is a working credential for every
+installation**, and Sphurana has superuser reach into the databases it connects
+to and binds to the whole LAN. The values live in the repository and in every
+bundle handed out.
+
+Two ways to not use them:
+
+- Put `DEV_PASSWORD` / `APP_PASSWORD` in an answers file (see
+  [deploy/answers.example.conf](deploy/answers.example.conf)) for a per-site install.
+- Edit `.env` on the machine afterwards and restart the service. A later
+  re-install keeps what it finds, so an upgrade never reverts a customer who
+  has done this.
+
+Deploying by hand — following this document rather than the installer — put
+your own values in `.env` and ignore the shipped ones entirely.
 
 ⚠️ **`dotenv` reads `.env` from the process's working directory.** The systemd unit below sets `WorkingDirectory=/opt/sphurana` for exactly this reason. If you'd rather keep secrets out of the application directory, drop `.env` and use `EnvironmentFile=` in the unit instead — the app reads `process.env` either way.
 
@@ -132,99 +179,164 @@ Notes on the unit:
 
 ## 4. Serve the frontend and proxy the API
 
-nginx site config:
+Caddy, as its own systemd service. One binary, one config file, and — critically
+— it never goes near ports 80 or 443.
 
-```nginx
-server {
-    listen 80;
-    server_name sphurana.internal.example;
-    return 301 https://$host$request_uri;
+`/opt/sphurana/Caddyfile`:
+
+```
+{
+    admin off
+    # Without this, Caddy ALSO binds port 80 to redirect http->https, even
+    # though the site below is on 8443 — and that collides with IIS/Apache/
+    # nginx. This single line is what makes coexistence work.
+    auto_https disable_redirects
 }
 
-server {
-    listen 443 ssl;
-    server_name sphurana.internal.example;
+sphurana.internal.example:8443 {
+    # Caddy issues its own certificate. Replace with
+    #   tls /etc/sphurana/certs/sphurana.crt /etc/sphurana/certs/sphurana.key
+    # if the customer provided one.
+    tls internal
 
-    ssl_certificate     /etc/ssl/certs/sphurana.crt;
-    ssl_certificate_key /etc/ssl/private/sphurana.key;
-
-    root /opt/sphurana/dist;
-    index index.html;
-
-    location / {
-        try_files $uri $uri/ /index.html;
+    handle /api/* {
+        # 127.0.0.1 is required: the backend only trusts X-Forwarded-For from
+        # a proxy on loopback (constraint 2). Caddy sets X-Forwarded-For and
+        # X-Forwarded-Proto automatically, and imposes no short read timeout —
+        # which matters because failed logins are queued for up to 30s
+        # (MAX_QUEUE_WAIT_MS in server/loginLockout.js) and long scans and
+        # diffs go through here too.
+        reverse_proxy 127.0.0.1:4000
     }
 
-    location /api/ {
-        proxy_pass http://127.0.0.1:4000;
-        proxy_set_header Host              $host;
-        proxy_set_header X-Real-IP         $remote_addr;
-        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-
-        # Login attempts are deliberately *queued* rather than refused, for up
-        # to 30s (MAX_QUEUE_WAIT_MS in server/loginLockout.js). nginx's 60s
-        # default is fine; do not tune this below ~60s or throttled-but-valid
-        # logins will surface as 504s.
-        proxy_read_timeout 120s;
+    handle {
+        root * /opt/sphurana/dist
+        try_files {path} /index.html
+        file_server
     }
 }
 ```
 
-- `proxy_pass` targets `127.0.0.1` — the loopback hop is what makes `X-Forwarded-For` trusted (constraint 2).
-- `X-Forwarded-For` is the header that carries the real client IP through to the per-IP login throttle. Without it, the throttle is effectively global.
-- Long-running scans and diffs go through this location too; the generous read timeout covers them as well.
+`/etc/systemd/system/sphurana-proxy.service`:
+
+```ini
+[Unit]
+Description=Sphurana web server (Caddy)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sphurana
+Group=sphurana
+WorkingDirectory=/opt/sphurana
+ExecStart=/opt/sphurana/caddy run --config /opt/sphurana/Caddyfile --adapter caddyfile
+ExecReload=/opt/sphurana/caddy reload --config /opt/sphurana/Caddyfile --adapter caddyfile --force
+Restart=on-failure
+RestartSec=5
+# No CAP_NET_BIND_SERVICE: 8443 is unprivileged. Serving on 443 would need it.
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+# Caddy keeps its generated certificate here.
+Environment=XDG_DATA_HOME=/var/lib/sphurana
+Environment=XDG_CONFIG_HOME=/var/lib/sphurana
+ReadWritePaths=/var/lib/sphurana
+
+[Install]
+WantedBy=multi-user.target
+```
 
 ```bash
-sudo nginx -t && sudo systemctl reload nginx
+sudo /opt/sphurana/caddy validate --config /opt/sphurana/Caddyfile --adapter caddyfile
 ```
+
+```bash
+sudo systemctl daemon-reload && sudo systemctl enable --now sphurana-proxy
+```
+
+Confirm it took only the port it should — this is the check that proves the
+existing web server is safe:
+
+```bash
+sudo ss -ltnp | grep caddy
+```
+
+One `LISTEN ... :8443` line and nothing else. If you see `:80` or `:443`, the
+`auto_https disable_redirects` line is missing.
 
 ## 5. Close off the backend port
 
-`app.listen(port)` in [server/index.js:53](server/index.js) passes no host, so the backend binds `0.0.0.0` — port 4000 is reachable from the whole LAN by default, bypassing TLS and the proxy entirely. There is no config option for this; the firewall is your control unless you change the code.
+`app.listen(port)` in [server/index.js](server/index.js) passes no host, so the backend binds `0.0.0.0` — port 4000 is reachable from the whole LAN by default, bypassing TLS and the proxy entirely. There is no config option for this; the firewall is your control unless you change the code.
 
 ```bash
-sudo ufw allow 443/tcp
-sudo ufw deny 4000/tcp
-sudo ufw enable
+sudo ufw allow 8443/tcp
 ```
+
+```bash
+sudo ufw deny 4000/tcp
+```
+
+Leave any existing rules for 80 and 443 exactly as they are — they belong to
+whatever else is serving on this machine.
 
 ## 6. Verify the deployment
 
-Run these from a *different* machine on the network, not from the host itself.
+The installers run all of this automatically and fail the install if any check
+does not pass. Doing it by hand, run these from a *different* machine on the
+network, not from the host itself. `-k` because an internally-issued
+certificate is the normal outcome.
 
 ```bash
-# Frontend is served
-curl -sS -o /dev/null -w '%{http_code}\n' https://sphurana.internal.example/          # 200
-
-# API is reachable through the proxy, same origin
-curl -sS https://sphurana.internal.example/api/auth/me                                # {"authenticated":false}
-
-# Login works end to end
-curl -sS -c /tmp/sph.jar -X POST https://sphurana.internal.example/api/auth/login \
-  -H 'Content-Type: application/json' \
-  -d '{"username":"YOUR_USER","password":"YOUR_PASSWORD"}'                            # {"ok":true,...}
-
-# Session cookie is accepted
-curl -sS -b /tmp/sph.jar https://sphurana.internal.example/api/auth/me                # {"authenticated":true,...}
-
-# Backend port is NOT reachable off-host
-nc -z -w2 sphurana.internal.example 4000 && echo "EXPOSED — fix the firewall" || echo "closed"
+curl -sk -o /dev/null -w 'frontend: %{http_code}\n' https://sphurana.internal.example:8443/
 ```
-
-Then confirm the client IP is actually reaching Express — this is the check that catches a misconfigured proxy, and nothing else will. Send four or five wrong-password logins in quick succession from one machine and time them:
 
 ```bash
-for i in $(seq 1 5); do
-  /usr/bin/time -f "attempt $i: %es" curl -sS -o /dev/null -X POST \
-    https://sphurana.internal.example/api/auth/login \
-    -H 'Content-Type: application/json' -d '{"username":"x","password":"y"}'
-done
+curl -sk https://sphurana.internal.example:8443/api/auth/me
 ```
 
-The first three return immediately; later ones take progressively longer (1s, 2s, 4s…). Now repeat from a *second* machine: those attempts should again be immediate. If the second machine is also delayed, `X-Forwarded-For` is not getting through and every operator shares one throttle queue — recheck constraint 2 and the `proxy_set_header` lines.
+That must print `{"authenticated":false}` — which proves the frontend and the
+API are on one origin (constraint 1).
 
-Finally, log in through a browser and connect to a real Postgres instance to confirm outbound reach and credentials.
+```bash
+curl -sk -c /tmp/sph.jar -X POST https://sphurana.internal.example:8443/api/auth/login -H 'Content-Type: application/json' -d '{"username":"Sphurana_dev","password":"sphurana@admin007"}'
+```
+
+Expect `{"ok":true,...}` with `role`, `isDeveloper` and the `screens` array. Use
+whatever password the deployment actually has if you changed it.
+
+```bash
+curl -sk -b /tmp/sph.jar https://sphurana.internal.example:8443/api/auth/me
+```
+
+```bash
+nc -z -w2 sphurana.internal.example 4000 && echo "EXPOSED - fix the firewall" || echo "closed"
+```
+
+Then confirm the existing web server is still serving, which is the check that
+matters most on a machine running IIS or Apache:
+
+```bash
+curl -sk -o /dev/null -w 'existing site on 443: %{http_code}\n' https://sphurana.internal.example/
+```
+
+Finally, confirm the client IP is actually reaching Express. Nothing else
+catches a misconfigured proxy. Send five wrong-password logins from one machine
+and time them:
+
+```bash
+for i in $(seq 1 5); do /usr/bin/time -f "attempt $i: %es" curl -sk -o /dev/null -X POST https://sphurana.internal.example:8443/api/auth/login -H 'Content-Type: application/json' -d '{"username":"Sphurana_dev","password":"wrong"}'; done
+```
+
+The first three return immediately; later ones take progressively longer (1s,
+2s, 4s…). Now repeat from a *second* machine: those attempts should again be
+immediate. If the second machine is also delayed, `X-Forwarded-For` is not
+getting through and every operator shares one throttle queue — recheck
+constraint 2 and that the proxy really is on `127.0.0.1`.
+
+Log in through a browser and connect to a real Postgres instance to confirm
+outbound reach, then grant `Sphurana_app` its screens in Access Control — it
+sees nothing at all until someone does.
 
 ## Operating it
 
@@ -285,28 +397,40 @@ sudo -u sphurana npm ci && sudo -u sphurana npm run build
 sudo systemctl restart sphurana
 ```
 
-No database migrations and no persistent application state are involved — Sphurana stores nothing of its own — so rollback is just checking out the previous commit and rebuilding. `.env` is untouched by either direction.
+No database migrations are involved, so rollback is just checking out the previous commit and rebuilding. `.env` is untouched by either direction.
+
+Sphurana's one piece of persistent state is the screen-access config
+(`SPHURANA_ACCESS_CONFIG`, default `sphurana-access.json` in the working
+directory — the installers put it in `/var/lib/sphurana/access.json`). It
+survives rollback safely: unknown screen ids are dropped rather than rejected
+([screenAccess.js](server/screenAccess.js)), so a config written by a newer
+version still loads on an older one.
 
 ### Logs
 
 ```bash
 journalctl -u sphurana -f           # backend
-tail -f /var/log/nginx/access.log   # proxy
+```
+
+```bash
+journalctl -u sphurana-proxy -f     # web server
 ```
 
 ## Hardening worth doing
 
 These are gaps in the current code, listed with the change each needs. None is applied in the repo today.
 
-**Mark the session cookie `Secure` and `SameSite`.** [server/index.js:38](server/index.js) sets `httpOnly` and `maxAge` but not `secure`, so the session cookie will travel over a plaintext connection if one is ever reachable. Behind the nginx config above (which forwards `X-Forwarded-Proto` and is trusted over loopback), this is safe to turn on:
+**Change the shipped passwords.** The installers configure the same two passwords at every site (see [The installers ship fixed passwords](#the-installers-ship-fixed-passwords)). Per-site passwords via an answers file, or edited into `.env` afterwards, remove the "one leaked bundle opens every installation" property entirely. This is the highest-value item on this list.
+
+**Mark the session cookie `Secure` and `SameSite`.** [server/index.js](server/index.js) sets `httpOnly` and `maxAge` but not `secure`, so the session cookie will travel over a plaintext connection if one is ever reachable. Behind the Caddy config above (which forwards `X-Forwarded-Proto` and is trusted over loopback), this is safe to turn on:
 
 ```js
 cookie: { httpOnly: true, secure: true, sameSite: "lax", maxAge: 1000 * 60 * 60 * 8 },
 ```
 
-⚠️ With `secure: true`, logins over plain HTTP stop working entirely — make sure HTTPS is in place and the redirect works before shipping it.
+⚠️ With `secure: true`, logins over plain HTTP stop working entirely — make sure HTTPS is in place before shipping it. Note that Sphurana deliberately does not redirect from HTTP (that would mean binding port 80, which belongs to the existing web server), so there is no fallback path.
 
-**Bind the backend to loopback.** Rather than relying on the firewall alone, `app.listen(port, "127.0.0.1")` would make port 4000 unreachable off-host by construction. This is a one-line change to [server/index.js:53](server/index.js) and a strict improvement given the proxy must be same-host anyway.
+**Bind the backend to loopback.** Rather than relying on the firewall alone, `app.listen(port, "127.0.0.1")` would make port 4000 unreachable off-host by construction. This is a one-line change to [server/index.js](server/index.js) and a strict improvement given the web server must be same-host anyway.
 
 **Put an auth layer in front for hostile networks.** The login throttle is per-process and per-IP; it is not a distributed rate limit and is not hardened against a multi-IP attacker. On anything less than a fully trusted network, front Sphurana with SSO, mTLS, or a WAF.
 
@@ -316,6 +440,7 @@ Stated plainly so nobody discovers it during an incident:
 
 - **No high availability.** One process on one host; restarting it logs everyone out. Constraint 3 rules out a second replica without code changes.
 - **No durable sessions.** `MemoryStore` is in-process and in-memory. A real session store is the prerequisite for ever running more than one instance.
-- **No per-user identity or audit trail.** One shared credential, and the console can run DDL and read log files on target servers. Who did what is not recorded anywhere.
+- **No per-user identity or audit trail.** Two shared accounts, not per-person logins. `Sphurana_dev` can run DDL and read log files on target servers, and with the shipped passwords every site's accounts are identical. Who did what is not recorded anywhere.
+- **No HTTPS on the standard port.** Sphurana serves on 8443 so the machine's existing web server keeps 80 and 443. Every address therefore carries a port, and there is no HTTP→HTTPS redirect to catch someone who omits it.
 - **Superuser required for query log streaming.** [routes/logStream.js](server/routes/logStream.js) refuses with a 403 for non-superusers, because it uses `ALTER SYSTEM` and `pg_read_binary_file`. Other features work fine with an ordinary role.
-- **No backend bundling step.** `server/` runs from source against `node_modules`, so the deployed tree needs its dependencies installed on the host.
+- **No backend bundling step.** `server/` runs from source against `node_modules`, so the deployed tree needs its dependencies present. The offline bundle ships them prebuilt, so nothing has to be installed at the customer site.

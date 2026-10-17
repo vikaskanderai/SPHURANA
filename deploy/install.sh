@@ -27,6 +27,10 @@ CERT_DIR="/etc/sphurana/certs"
 ENV_FILE="${INSTALL_DIR}/.env"
 ACCESS_CONFIG="${STATE_DIR}/access.json"
 API_PORT="4000"
+# Sphurana serves on its own port and NEVER takes 80 or 443. Those belong to
+# whatever the customer already runs on this machine (IIS, Apache, nginx),
+# which must keep working untouched.
+HTTPS_PORT="8443"
 PROXY_SERVICE="sphurana-proxy"
 
 # Shipped credentials. The field engineer is never asked for these and never
@@ -37,6 +41,12 @@ DEFAULT_APP_PASSWORD="sphurana@987"
 
 NODE_MIN_MAJOR="22"
 CADDY_URL="https://caddyserver.com/api/download?os=linux&arch=amd64"
+# Where a bundled Node.js runtime is unpacked when the machine has none.
+NODE_RUNTIME_DIR="/opt/sphurana-runtime"
+# Absolute path to the node the service runs. Resolved during install, never
+# left to PATH: a unit that relies on PATH is at the mercy of whatever the
+# service manager happens to export.
+NODE_BIN=""
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PAYLOAD_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
@@ -260,22 +270,20 @@ preflight() {
 
   # --- Node
   local nmaj; nmaj="$(node_major)"
-  if (( nmaj == 0 )); then
-    if (( ONLINE )); then
-      need_warning "Node.js is not installed." "The installer will install Node.js ${NODE_MIN_MAJOR}."
+  local bundled_node="${SCRIPT_DIR}/vendor/node-linux-x64.tar.gz"
+  if (( nmaj >= NODE_MIN_MAJOR )); then
+    ok "Node.js ${nmaj}"
+  else
+    local what="is not installed"
+    (( nmaj > 0 )) && what="${nmaj} is too old (need ${NODE_MIN_MAJOR}+)"
+    if [[ -f "$bundled_node" ]]; then
+      need_warning "Node.js ${what}." "The installer will install it from the bundle - no internet needed."
+    elif (( ONLINE )); then
+      need_warning "Node.js ${what}." "The installer will download and install it."
     else
-      need_error "Node.js is not installed and there is no internet access to fetch it." \
+      need_error "Node.js is missing or too old, it is not in this bundle, and there is no internet access." \
                  "Install Node.js ${NODE_MIN_MAJOR} or newer on this machine first, then run this script again."
     fi
-  elif (( nmaj < NODE_MIN_MAJOR )); then
-    if (( ONLINE )); then
-      need_warning "Node.js ${nmaj} is too old (need ${NODE_MIN_MAJOR}+)." "The installer will upgrade it."
-    else
-      need_error "Node.js ${nmaj} is too old (need ${NODE_MIN_MAJOR}+) and there is no internet access to upgrade it." \
-                 "Upgrade Node.js on this machine first, then run this script again."
-    fi
-  else
-    ok "Node.js ${nmaj}"
   fi
 
   # --- the web server. Shipped as a single file inside the bundle so an
@@ -319,18 +327,18 @@ preflight() {
   local sphurana_running=0
   systemctl is-active --quiet "$SERVICE" 2>/dev/null && sphurana_running=1
 
-  # Both ports matter: the web server also listens on 80 to redirect people
-  # who type the address without "https://", and it refuses to start at all
-  # if either port is taken.
   local proxy_running=0
   systemctl is-active --quiet "$PROXY_SERVICE" 2>/dev/null && proxy_running=1
-  local p
-  for p in 80 443; do
-    if port_in_use "$p" && (( ! proxy_running )); then
-      need_error "Something else is already using port ${p} (often Apache, nginx or IIS)." \
-                 "Find it with: ss -ltnp | grep :${p} - then stop and disable it, or install Sphurana on a different machine."
-    fi
-  done
+  if port_in_use "$HTTPS_PORT" && (( ! proxy_running )); then
+    need_error "Something else is already using port ${HTTPS_PORT}." \
+               "Find it with: ss -ltnp | grep :${HTTPS_PORT} - then stop it, or put HTTPS_PORT=<other port> in an answers file."
+  fi
+
+  # Ports 80 and 443 are deliberately NOT checked: Sphurana does not use them
+  # and does not touch whatever is serving them.
+  if port_in_use 80 || port_in_use 443; then
+    ok "Another web server is using ports 80/443 - Sphurana will not touch it"
+  fi
   if port_in_use "$API_PORT" && (( ! sphurana_running )); then
     need_error "Something else is already using port ${API_PORT}." \
                "Find it with: ss -ltnp | grep :${API_PORT} - then stop it, or set a different API_PORT in the answers file."
@@ -403,6 +411,7 @@ load_answers() {
       TLS_KEY)       SPH_TLS_KEY="$value" ;;
       MAX_BACKENDS)  SPH_MAX_BACKENDS="$value" ;;
       API_PORT)      API_PORT="$value" ;;
+      HTTPS_PORT)    HTTPS_PORT="$value" ;;
     esac
   done < "$ANSWERS_FILE"
 }
@@ -465,6 +474,45 @@ gather_answers() {
 
 # ------------------------------------------------------------------ install
 
+# Unpacks the Node.js runtime shipped in the bundle. Returns non-zero when
+# the bundle has none, so the caller can fall back to the package manager.
+install_node_from_bundle() {
+  local tarball="${SCRIPT_DIR}/vendor/node-linux-x64.tar.gz"
+  [[ -f "$tarball" ]] || return 1
+
+  say "  Using the Node.js runtime in this bundle (no internet needed)..."
+  rm -rf "$NODE_RUNTIME_DIR"
+  install -d -o root -g root -m 755 "$NODE_RUNTIME_DIR"
+  tar -xzf "$tarball" -C "$NODE_RUNTIME_DIR" --strip-components=1 \
+    || die "Could not unpack the Node.js runtime from the bundle." \
+           "The bundle may be damaged - ask the Sphurana team for a fresh copy."
+
+  NODE_BIN="${NODE_RUNTIME_DIR}/bin/node"
+
+  # Also symlinked onto the system PATH, purely as a convenience so the
+  # documented maintenance commands ("npm run cleanup") work for whoever
+  # follows. The service itself uses NODE_BIN, so these are optional - which
+  # is why an existing file is left strictly alone rather than overwritten.
+  # Replacing someone else's /usr/local/bin/node would be a silent change to
+  # a machine we were only asked to add Sphurana to, and uninstalling would
+  # then remove a binary we never owned.
+  local b target
+  for b in node npm npx; do
+    [[ -x "${NODE_RUNTIME_DIR}/bin/${b}" ]] || continue
+    target="/usr/local/bin/${b}"
+    if [[ ! -e "$target" ]]; then
+      ln -s "${NODE_RUNTIME_DIR}/bin/${b}" "$target"
+    elif [[ -L "$target" && "$(readlink -f "$target")" == "${NODE_RUNTIME_DIR}"/* ]]; then
+      :   # already ours, from a previous install
+    else
+      warn "Left the existing ${target} alone; Sphurana uses its own copy."
+    fi
+  done
+  hash -r 2>/dev/null || true
+  ok "Node.js $("${NODE_RUNTIME_DIR}/bin/node" -v) installed"
+  return 0
+}
+
 install_packages() {
   local wanted=()
   have curl || wanted+=("curl")
@@ -478,27 +526,43 @@ install_packages() {
   local nmaj; nmaj="$(node_major)"
   local need_node=0
   (( nmaj < NODE_MIN_MAJOR )) && need_node=1
+  # Resolved here, before any early return below, so the systemd unit always
+  # has an absolute path to name.
+  (( need_node )) || NODE_BIN="$(command -v node || true)"
 
   if (( ${#wanted[@]} == 0 )) && (( ! need_node )); then
     ok "All required packages are already installed"
+    [[ -n "$NODE_BIN" ]] || die "Could not locate the node binary." \
+                                "Install Node.js ${NODE_MIN_MAJOR} or newer manually, then run this script again."
     return 0
   fi
 
-  (( ONLINE )) || die "Packages are missing but this machine has no internet access." \
-                      "Install them manually, or use the offline bundle."
-
   step "Installing required packages"
-  pkg_refresh
+
+  # A bundled Node needs no network at all, so only insist on connectivity
+  # when something actually has to come from the package manager.
+  if (( ${#wanted[@]} > 0 )) || [[ ! -f "${SCRIPT_DIR}/vendor/node-linux-x64.tar.gz" ]]; then
+    (( ONLINE )) || die "Packages are missing but this machine has no internet access." \
+                        "Install them manually, or use the offline bundle."
+    pkg_refresh
+  fi
 
   if (( need_node )); then
-    say "  Installing Node.js ${NODE_MIN_MAJOR}..."
-    case "$PKG" in
-      apt)     curl -fsSL "https://deb.nodesource.com/setup_${NODE_MIN_MAJOR}.x" | bash - >/dev/null ;;
-      dnf|yum) curl -fsSL "https://rpm.nodesource.com/setup_${NODE_MIN_MAJOR}.x" | bash - >/dev/null ;;
-    esac
-    pkg_install nodejs
-    ok "Node.js $(node -v)"
+    if ! install_node_from_bundle; then
+      say "  Installing Node.js ${NODE_MIN_MAJOR}..."
+      case "$PKG" in
+        apt)     curl -fsSL "https://deb.nodesource.com/setup_${NODE_MIN_MAJOR}.x" | bash - >/dev/null ;;
+        dnf|yum) curl -fsSL "https://rpm.nodesource.com/setup_${NODE_MIN_MAJOR}.x" | bash - >/dev/null ;;
+      esac
+      pkg_install nodejs
+      hash -r 2>/dev/null || true
+      NODE_BIN="$(command -v node || true)"
+      ok "Node.js $(node -v)"
+    fi
   fi
+  [[ -n "$NODE_BIN" ]] || NODE_BIN="$(command -v node || true)"
+  [[ -n "$NODE_BIN" ]] || die "Could not find the node binary after installing it." \
+                              "Install Node.js ${NODE_MIN_MAJOR} or newer manually, then run this script again."
 
   if (( ${#wanted[@]} > 0 )); then
     say "  Installing: ${wanted[*]}"
@@ -521,7 +585,9 @@ create_user_and_dirs() {
   # 755 on the install dir: the web server has to traverse it to serve dist/.
   install -d -o "$APP_USER" -g "$APP_USER" -m 755 "$INSTALL_DIR"
   install -d -o "$APP_USER" -g "$APP_USER" -m 750 "$STATE_DIR"
-  install -d -o root -g root -m 755 /etc/sphurana
+  # Derived from CERT_DIR rather than written out again, so moving CERT_DIR
+  # cannot leave its parent uncreated.
+  install -d -o root -g root -m 755 "$(dirname "$CERT_DIR")"
   install -d -o root -g root -m 750 "$CERT_DIR"
   ok "Folders ready"
 }
@@ -531,13 +597,13 @@ copy_application() {
 
   # Never copy the source .env over a configured one, and never drag the
   # git history onto a customer machine.
-  local excludes=(--exclude=.git --exclude=.env --exclude=deploy --exclude='*.log')
+  local excludes=(--exclude=.git --exclude=.env --exclude=deploy --exclude='*.log'
+                  --exclude=INSTALL.sh --exclude=CHECK-FIRST.sh --exclude=READ-ME-FIRST.txt)
   if have rsync; then
     rsync -a --delete "${excludes[@]}" "${PAYLOAD_DIR}/" "${INSTALL_DIR}/"
   else
     # tar keeps this to one pass and preserves modes without needing rsync.
-    tar -C "$PAYLOAD_DIR" --exclude=.git --exclude=.env --exclude=deploy -cf - . \
-      | tar -C "$INSTALL_DIR" -xf -
+    tar -C "$PAYLOAD_DIR" "${excludes[@]}" -cf - . | tar -C "$INSTALL_DIR" -xf -
   fi
   chown -R "$APP_USER":"$APP_USER" "$INSTALL_DIR"
   ok "Application files in place"
@@ -582,6 +648,12 @@ SESSION_SECRET=${secret}
 API_PORT=${API_PORT}
 SPHURANA_MAX_BACKENDS=${SPH_MAX_BACKENDS}
 
+# Not read by the app - recorded so that uninstalling knows which firewall
+# rule to remove, and so anyone reading this file can see where Sphurana is
+# served. Change it here and the firewall rule will be stale; use the
+# installer instead.
+SPHURANA_HTTPS_PORT=${HTTPS_PORT}
+
 # Kept outside ${INSTALL_DIR} so reinstalling never wipes the screen grants.
 SPHURANA_ACCESS_CONFIG=${ACCESS_CONFIG}
 ENVEOF
@@ -612,7 +684,7 @@ WorkingDirectory=${INSTALL_DIR}
 Environment=NODE_ENV=production
 # PORT is deliberately NOT set - setting it makes the backend listen on
 # PORT+1000 and ignore API_PORT, which breaks the proxy.
-ExecStart=/usr/bin/env node server/index.js
+ExecStart=${NODE_BIN} server/index.js
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal
@@ -667,9 +739,18 @@ install_proxy() {
 # Written by the Sphurana installer. Changes here are overwritten on reinstall.
 {
     admin off
+    # Caddy would otherwise also bind port 80 to redirect http->https, which
+    # would collide with whatever already serves 80 on this machine.
+    auto_https disable_redirects
+    # And it would otherwise try to install its own root certificate into this
+    # machine's trust store on every start. It runs unprivileged so that always
+    # fails, logging an alarming ERROR when nothing is wrong - and modifying a
+    # customer's trust store is not ours to do anyway. Engineers are told to
+    # expect the browser warning instead.
+    skip_install_trust
 }
 
-${SPH_FQDN} {
+${SPH_FQDN}:${HTTPS_PORT} {
 ${tls_line}
 
     handle /api/* {
@@ -706,8 +787,7 @@ ExecStart=${caddy} run --config ${INSTALL_DIR}/Caddyfile --adapter caddyfile
 ExecReload=${caddy} reload --config ${INSTALL_DIR}/Caddyfile --adapter caddyfile --force
 Restart=on-failure
 RestartSec=5
-# Needed to listen on 443 without running as root.
-AmbientCapabilities=CAP_NET_BIND_SERVICE
+# No CAP_NET_BIND_SERVICE: Sphurana serves on an unprivileged port.
 NoNewPrivileges=true
 ProtectSystem=full
 ProtectHome=true
@@ -720,6 +800,7 @@ ReadWritePaths=${STATE_DIR}
 WantedBy=multi-user.target
 PROXYEOF
 
+  "$caddy" fmt --overwrite "${INSTALL_DIR}/Caddyfile" >/dev/null 2>&1 || true
   "$caddy" validate --config "${INSTALL_DIR}/Caddyfile" --adapter caddyfile >/dev/null 2>&1 \
     || die "The web server configuration is not valid." \
            "This usually means the server address contains something unexpected. Re-run and enter a plain hostname or IP."
@@ -733,16 +814,14 @@ configure_firewall() {
   step "Configuring the firewall"
 
   if have ufw && ufw status 2>/dev/null | grep -q "Status: active"; then
-    ufw allow 443/tcp >/dev/null 2>&1 || true
-    ufw allow 80/tcp  >/dev/null 2>&1 || true
+    ufw allow "${HTTPS_PORT}/tcp" >/dev/null 2>&1 || true
     # The backend binds every interface; only the proxy should reach it.
     ufw deny "${API_PORT}/tcp" >/dev/null 2>&1 || true
-    ok "ufw: opened 80/443, blocked ${API_PORT}"
+    ok "ufw: opened ${HTTPS_PORT}, blocked ${API_PORT}"
   elif have firewall-cmd && systemctl is-active --quiet firewalld 2>/dev/null; then
-    firewall-cmd --permanent --add-service=http  >/dev/null 2>&1 || true
-    firewall-cmd --permanent --add-service=https >/dev/null 2>&1 || true
+    firewall-cmd --permanent --add-port="${HTTPS_PORT}/tcp" >/dev/null 2>&1 || true
     firewall-cmd --reload >/dev/null 2>&1 || true
-    ok "firewalld: opened 80/443 (port ${API_PORT} stays closed by default)"
+    ok "firewalld: opened ${HTTPS_PORT} (port ${API_PORT} stays closed by default)"
   else
     warn "No active firewall found. Port ${API_PORT} may be reachable from the network."
     warn "Ask the customer's IT team to block port ${API_PORT} from outside this machine."
@@ -765,8 +844,39 @@ start_services() {
            "Run: journalctl -u ${SERVICE} -n 50 --no-pager - the reason is almost always a bad value in ${ENV_FILE}."
   systemctl is-active --quiet "$PROXY_SERVICE" \
     || die "The Sphurana web server did not start." \
-           "Run: journalctl -u ${PROXY_SERVICE} -n 50 --no-pager - usually port 443 is taken by something else."
-  ok "Sphurana is running"
+           "Run: journalctl -u ${PROXY_SERVICE} -n 50 --no-pager - usually port ${HTTPS_PORT} is taken by something else."
+
+  # "active" is not "ready". systemd marks a Type=simple unit active the
+  # moment the process forks, and the web server then has to generate its own
+  # certificate authority and leaf certificate before it can complete a single
+  # TLS handshake. On a fresh install that takes a few seconds, and every
+  # HTTPS request fails until it finishes - which made verification report
+  # three failures on a completely healthy install.
+  #
+  # So wait for the thing that actually matters: the endpoint answering.
+  # Measured on a real install: the web server logs "server running" and
+  # starts accepting connections 26ms BEFORE "certificate obtained
+  # successfully" - it fetches its certificate asynchronously. A single
+  # request fired straight after "active" lands inside that window and fails
+  # the TLS handshake, which is exactly what reported three failures on a
+  # healthy install. Half-second polling so the normal case costs one tick.
+  printf '  Waiting for the web server to be ready'
+  local ready=0 i
+  for i in $(seq 1 90); do
+    if curl_site -o /dev/null "https://${SPH_FQDN}:${HTTPS_PORT}/api/auth/me" 2>/dev/null; then
+      ready=1; break
+    fi
+    printf '.'
+    sleep 0.5
+  done
+  printf '\n'
+  if (( ready )); then
+    ok "Sphurana is running and answering"
+  else
+    # Not fatal here: verification runs next and reports precisely what is
+    # wrong, which is more useful than a generic timeout message.
+    warn "The web server did not answer within 45s - the checks below will show what is wrong."
+  fi
 }
 
 # ---------------------------------------------------------------- verifying
@@ -784,15 +894,27 @@ verify_step() {
 }
 
 curl_site() {
-  # --resolve so the certificate's name matches even before DNS is set up;
-  # -k because a self-signed certificate is a normal outcome here.
-  curl -sk --max-time 20 --resolve "${SPH_FQDN}:443:127.0.0.1" "$@"
+  # --resolve points the configured name at loopback, so verification works
+  # before the customer's DNS knows the name, while still sending the right
+  # SNI. -k because an internally-issued certificate is the normal outcome.
+  #
+  # It must NOT be used when the address is already an IP literal: curl does
+  # no name lookup for one, and passing --resolve anyway makes the request
+  # fail outright (empirically: 000 with it, 200 without). An IP is a very
+  # normal thing for an engineer to enter - often the only thing reachable
+  # from other machines - and this previously failed three verification
+  # checks on a completely healthy install.
+  if [[ "$SPH_FQDN" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ || "$SPH_FQDN" == *:* ]]; then
+    curl -sk --max-time 20 "$@"
+  else
+    curl -sk --max-time 20 --resolve "${SPH_FQDN}:${HTTPS_PORT}:127.0.0.1" "$@"
+  fi
 }
 
-check_frontend()  { [[ "$(curl_site -o /dev/null -w '%{http_code}' "https://${SPH_FQDN}/")" == "200" ]]; }
-check_api()       { curl_site "https://${SPH_FQDN}/api/auth/me" | grep -q '"authenticated":false'; }
+check_frontend()  { [[ "$(curl_site -o /dev/null -w '%{http_code}' "https://${SPH_FQDN}:${HTTPS_PORT}/")" == "200" ]]; }
+check_api()       { curl_site "https://${SPH_FQDN}:${HTTPS_PORT}/api/auth/me" | grep -q '"authenticated":false'; }
 check_login()     {
-  curl_site -X POST "https://${SPH_FQDN}/api/auth/login" \
+  curl_site -X POST "https://${SPH_FQDN}:${HTTPS_PORT}/api/auth/login" \
     -H 'Content-Type: application/json' \
     --data-binary "$(printf '{"username":"Sphurana_dev","password":"%s"}' "$SPH_DEV_PASSWORD")" \
     | grep -q '"ok":true'
@@ -833,7 +955,7 @@ summary() {
   printf '%s  %s is installed and working.%s\n' "$C_BOLD" "$APP_NAME" "$C_RESET"
   printf '%s' "$C_GREEN"; printf '=%.0s' {1..70}; printf '%s\n\n' "$C_RESET"
 
-  printf '  Address:   %shttps://%s/%s\n\n' "$C_BOLD" "$SPH_FQDN" "$C_RESET"
+  printf '  Address:   %shttps://%s:%s/%s\n\n' "$C_BOLD" "$SPH_FQDN" "$HTTPS_PORT" "$C_RESET"
 
   printf '  %sSign in with:%s\n' "$C_BOLD" "$C_RESET"
   if (( DEV_PASSWORD_IS_DEFAULT )); then
@@ -889,6 +1011,18 @@ uninstall() {
     exit 0
   fi
 
+  # Read the ports this deployment actually used BEFORE anything is deleted.
+  # Assuming the defaults would leave a site installed on custom ports with
+  # its real firewall rules still in place, while trying to delete rules that
+  # never existed.
+  local un_api_port="$API_PORT" un_https_port="$HTTPS_PORT" v
+  if [[ -f "$ENV_FILE" ]]; then
+    v="$(grep -E '^API_PORT=' "$ENV_FILE" | cut -d= -f2- || true)"
+    [[ -n "$v" ]] && un_api_port="$v"
+    v="$(grep -E '^SPHURANA_HTTPS_PORT=' "$ENV_FILE" | cut -d= -f2- || true)"
+    [[ -n "$v" ]] && un_https_port="$v"
+  fi
+
   systemctl stop "$SERVICE" 2>/dev/null || true
   systemctl disable "$SERVICE" 2>/dev/null || true
   rm -f "/etc/systemd/system/${SERVICE}.service"
@@ -901,8 +1035,41 @@ uninstall() {
   systemctl daemon-reload
   ok "Web server removed"
 
-  rm -rf "$INSTALL_DIR" /etc/sphurana
+  # Mirrors configure_firewall. Rules for 80/443 are never touched here
+  # because they were never created here - they belong to whatever else
+  # serves on this machine.
+  # Note the guard is only "is ufw installed", not "is ufw active" as it is
+  # when adding the rules. Removal has to be the more liberal of the two: if
+  # ufw were disabled between install and uninstall, an active-only check
+  # would leave Sphurana's rules sitting in its config forever. Deleting a
+  # rule that was never there is harmless.
+  if have ufw; then
+    ufw delete allow "${un_https_port}/tcp" >/dev/null 2>&1 || true
+    ufw delete deny "${un_api_port}/tcp" >/dev/null 2>&1 || true
+    ok "ufw: cleared any Sphurana rules for ${un_https_port} and ${un_api_port}"
+  elif have firewall-cmd; then
+    firewall-cmd --permanent --remove-port="${un_https_port}/tcp" >/dev/null 2>&1 || true
+    firewall-cmd --reload >/dev/null 2>&1 || true
+    ok "firewalld: cleared any Sphurana rule for ${un_https_port}"
+  else
+    say "  No active firewall found - no rules to remove."
+  fi
+
+  rm -rf "$INSTALL_DIR" "$(dirname "$CERT_DIR")"
   ok "Application files removed"
+
+  # Only the runtime this installer unpacked, and only symlinks pointing into
+  # it - never a Node that was already on the machine.
+  if [[ -d "$NODE_RUNTIME_DIR" ]]; then
+    local b
+    for b in node npm npx; do
+      if [[ -L "/usr/local/bin/${b}" ]] && [[ "$(readlink -f "/usr/local/bin/${b}")" == "${NODE_RUNTIME_DIR}"/* ]]; then
+        rm -f "/usr/local/bin/${b}"
+      fi
+    done
+    rm -rf "$NODE_RUNTIME_DIR"
+    ok "Bundled Node.js runtime removed"
+  fi
 
   if confirm "Also delete the saved access settings (${STATE_DIR})?"; then
     rm -rf "$STATE_DIR"
@@ -944,6 +1111,11 @@ main() {
 
   # Everything from here is captured for support.
   touch "$LOG_FILE" 2>/dev/null || LOG_FILE="/tmp/sphurana-install.log"
+  # 600 before anything is written to it. Everything this script prints is
+  # teed here, and that includes the closing summary with the account
+  # passwords in it - root's default umask would otherwise leave them
+  # world-readable in /var/log for any local user to read.
+  chmod 600 "$LOG_FILE" 2>/dev/null || true
   exec > >(tee -a "$LOG_FILE") 2>&1
 
   printf '\n%s  %s installer%s\n' "$C_BOLD" "$APP_NAME" "$C_RESET"

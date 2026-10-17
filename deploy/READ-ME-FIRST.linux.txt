@@ -1,0 +1,46 @@
+==========================================================
+  SPHURANA - HOW TO INSTALL
+==========================================================
+
+  1. In a terminal, in this folder, run:
+
+         ./CHECK-FIRST.sh
+
+     Enter the machine's password if you are asked.
+
+     Wait for the last line.
+       "This machine is ready"  -> go to step 2.
+       Anything marked [FAIL]   -> it tells you what to
+                                   fix. Fix it, then run
+                                   ./CHECK-FIRST.sh again.
+
+  2. Run:
+
+         ./INSTALL.sh
+
+     Press ENTER twice when it asks you anything.
+
+     Wait for the green box. That is the whole install.
+
+  3. The green box shows the web address and the
+     username and password. Open the address in a
+     browser. It will warn you about the certificate -
+     click "Advanced", then continue. That is normal.
+
+  4. Sign in, open ACCESS CONTROL, and tick the screens
+     the Sphurana_app account should be allowed to see.
+     Until you do this, that account sees nothing.
+
+  5. Connect to the customer's database once to check
+     that it works.
+
+----------------------------------------------------------
+  This does NOT affect any web server already on this
+  machine. Sphurana uses its own port (8443) and never
+  touches ports 80 or 443.
+----------------------------------------------------------
+  Something wrong? The installer prints a log file name
+  at the end. Send that file to the Sphurana team.
+
+  More detail: see the deploy folder, README.md
+==========================================================

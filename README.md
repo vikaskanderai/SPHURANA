@@ -114,4 +114,18 @@ npm run build
 
 Outputs a static frontend bundle via Vite (`dist/`, git-ignored). The backend (`server/`) still needs to run separately in production — there's no bundling step for it yet, and it doesn't serve the frontend, so something in front has to serve `dist/` and proxy `/api` to it.
 
-See **[DEPLOYMENT.md](DEPLOYMENT.md)** for the full deployment guide: reverse proxy and systemd setup, environment and capacity configuration, verification steps, and the operational hazards to know about (notably: stopping the backend mid-stream leaves query logging switched on across the target Postgres server).
+## Deploying
+
+Use the installers in [deploy/](deploy/) — they install Sphurana as a service behind its own web server on port 8443, check the machine before changing anything, and verify the result:
+
+```bash
+sudo ./deploy/install.sh          # Linux
+```
+
+```powershell
+.\deploy\install.ps1             # Windows (as Administrator)
+```
+
+`deploy/bundle.sh` builds self-contained offline bundles for field engineers (Node.js runtime, web server and prebuilt frontend included, so a customer site needs no internet and nothing preinstalled). [deploy/README.md](deploy/README.md) is the engineer-facing procedure.
+
+See **[DEPLOYMENT.md](DEPLOYMENT.md)** for what the installers do and why, how to deploy by hand, capacity tuning, and the operational hazards to know about — notably that stopping the backend mid-stream leaves query logging switched on across the target Postgres server, and that the installers ship the same two passwords at every site.
