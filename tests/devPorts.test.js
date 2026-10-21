@@ -110,10 +110,34 @@ describe("devPorts", () => {
 
     it("the fallback ports are themselves listenable, so a bad value degrades rather than breaking startup", async () => {
       process.env.PORT = "garbage";
-      const express = (await import("express")).default;
-      const server = express().listen(0); // 0 = OS-assigned; just proving no throw path
-      expect(() => express().listen(apiPort())).not.toThrow();
-      await new Promise(r => server.close(r));
+      const net = await import("node:net");
+      const port = apiPort();
+
+      // What this guards is that the fallback is a value Node's listen() will
+      // ACCEPT. A NaN, fractional or out-of-range port throws
+      // ERR_SOCKET_BAD_PORT synchronously, and that is the regression here.
+      //
+      // Whether the port is free is a different question, and not this test's
+      // business: EADDRINUSE proves the value was accepted and only the
+      // address was busy, so it counts as a pass. An earlier version of this
+      // test asserted `expect(() => listen(apiPort())).not.toThrow()`, which
+      // could never fail for the intended reason (listen reports EADDRINUSE
+      // asynchronously, never by throwing) and leaked a listening socket on
+      // the real default port for the rest of the run - so the whole suite
+      // failed on any machine that happened to be using port 4000.
+      const server = net.createServer();
+      const outcome = await new Promise(resolve => {
+        server.once("error", err => resolve(err.code));
+        server.once("listening", () => resolve("listening"));
+        try {
+          server.listen(port, "127.0.0.1");
+        } catch (err) {
+          resolve(`threw:${err.code}`);
+        }
+      });
+      await new Promise(resolve => server.close(resolve));
+
+      expect(["listening", "EADDRINUSE"]).toContain(outcome);
     });
   });
 });
