@@ -436,7 +436,19 @@ gather_answers() {
     say "  The address engineers will type into their browser to reach Sphurana."
     ask "Server address (hostname or IP)" "$default_fqdn" SPH_FQDN
   fi
+  # Trim, then validate. This value is interpolated straight into the
+  # Caddyfile's site line, and whitespace there does not fail - it SPLITS the
+  # line into several site addresses, with the extra ones silently taking
+  # Caddy's default port 443. Entering "my server" therefore produces a config
+  # that binds 443 and fights whatever already serves it, and "caddy validate"
+  # calls that configuration valid. Verified against the real binary.
+  SPH_FQDN="${SPH_FQDN#"${SPH_FQDN%%[![:space:]]*}"}"
+  SPH_FQDN="${SPH_FQDN%"${SPH_FQDN##*[![:space:]]}"}"
   [[ -n "$SPH_FQDN" ]] || die "No server address was given." "Re-run and enter a hostname or IP address."
+  if [[ ! "$SPH_FQDN" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+    die "\"${SPH_FQDN}\" is not a usable server address." \
+        "Enter just a hostname or an IP address - letters, digits, dots and hyphens only. No spaces, no http:// prefix, no port number."
+  fi
 
   # Passwords are shipped, not chosen. Anything already present - from an
   # answers file, or from a previous install on this machine - wins, so an
@@ -748,6 +760,12 @@ install_proxy() {
     # customer's trust store is not ours to do anyway. Engineers are told to
     # expect the browser warning instead.
     skip_install_trust
+    # Pinned explicitly as well as via XDG_DATA_HOME in the unit, so both
+    # platforms keep certificate state in the same known place and the
+    # uninstaller removes it with the rest of the state directory.
+    storage file_system {
+        root ${STATE_DIR}/caddy
+    }
 }
 
 ${SPH_FQDN}:${HTTPS_PORT} {

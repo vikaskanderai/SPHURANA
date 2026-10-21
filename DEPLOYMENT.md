@@ -191,6 +191,17 @@ Caddy, as its own systemd service. One binary, one config file, and — critical
     # though the site below is on 8443 — and that collides with IIS/Apache/
     # nginx. This single line is what makes coexistence work.
     auto_https disable_redirects
+    # Caddy would otherwise try to install its own root certificate into the
+    # machine trust store on every start. It runs unprivileged so that always
+    # fails, logging an ERROR that looks alarming when nothing is wrong — and
+    # rewriting a customer's trust store is not ours to do.
+    skip_install_trust
+    # Pinned, not left to the default: Caddy only honours XDG_DATA_HOME on
+    # Linux, so on Windows the certificate store would land in the service
+    # account's profile, outside anything the uninstaller knows about.
+    storage file_system {
+        root /var/lib/sphurana/caddy
+    }
 }
 
 sphurana.internal.example:8443 {
@@ -250,6 +261,13 @@ WantedBy=multi-user.target
 ```bash
 sudo /opt/sphurana/caddy validate --config /opt/sphurana/Caddyfile --adapter caddyfile
 ```
+
+⚠️ **The site address must contain no whitespace.** It is interpolated into the
+site line, and a space there does not fail — it *splits* the line into several
+site addresses, and the extra ones silently take Caddy's default port 443. An
+address of `my server` produces a config that binds 443 and fights IIS, and
+`caddy validate` reports it as valid. The installers reject anything outside
+letters, digits, dots and hyphens for exactly this reason.
 
 ```bash
 sudo systemctl daemon-reload && sudo systemctl enable --now sphurana-proxy

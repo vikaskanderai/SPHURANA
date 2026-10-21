@@ -372,7 +372,18 @@ function Get-Answers {
         Write-Host "  The address engineers will type into their browser to reach Sphurana."
         $Answer.Fqdn = Read-Answer "Server address (hostname or IP)" $env:COMPUTERNAME
     }
+    # Trim, then validate. This value is interpolated straight into the
+    # Caddyfile's site line, and whitespace there does not fail - it SPLITS
+    # the line into several site addresses, with the extra ones silently
+    # taking Caddy's default port 443. Entering "my server" therefore produces
+    # a config that binds 443 and fights IIS, and "caddy validate" calls that
+    # configuration valid. Verified against the real binary.
+    $Answer.Fqdn = $Answer.Fqdn.Trim()
     if (-not $Answer.Fqdn) { Stop-Install "No server address was given." "Re-run and enter a hostname or IP address." }
+    if ($Answer.Fqdn -notmatch '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$') {
+        Stop-Install "`"$($Answer.Fqdn)`" is not a usable server address." `
+            "Enter just a hostname or an IP address - letters, digits, dots and hyphens only. No spaces, no http:// prefix, no port number."
+    }
 
     # Passwords are shipped, not chosen. Anything already present - from an
     # answers file, or from a previous install on this machine - wins, so an
@@ -578,6 +589,7 @@ function Install-Proxy {
         $tlsLine = "    tls $($CertDir -replace '\\','/')/sphurana.crt $($CertDir -replace '\\','/')/sphurana.key"
     }
     $distPath = ($InstallDir -replace '\\','/') + "/dist"
+    $storePath = ($StateDir -replace '\\','/') + "/caddy"
 
     $caddyfile = @"
 {
@@ -590,6 +602,13 @@ function Install-Proxy {
     # nothing is wrong. Modifying a customer's trust store is not ours to do;
     # engineers are told to expect the browser warning instead.
     skip_install_trust
+    # Pinned explicitly rather than left to the default. Caddy only honours
+    # XDG_DATA_HOME on Linux, so on Windows the certificate store would
+    # otherwise land in the service account's profile - outside anything the
+    # uninstaller knows about, and surviving a reinstall.
+    storage file_system {
+        root $storePath
+    }
 }
 
 $($Answer.Fqdn):$HttpsPort {
@@ -615,6 +634,15 @@ $tlsLine
     Set-Content -Path (Join-Path $InstallDir "Caddyfile") -Value $caddyfile -Encoding UTF8
     # Keeps Caddy from logging "input is not formatted" on every start.
     & $caddy fmt --overwrite (Join-Path $InstallDir "Caddyfile") 2>&1 | Out-Null
+
+    # Parity with the Linux installer: catch a bad config here, with a clear
+    # message, rather than letting it surface later as a service that will not
+    # start for no stated reason.
+    & $caddy validate --config (Join-Path $InstallDir "Caddyfile") --adapter caddyfile 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Stop-Install "The web server configuration is not valid." `
+            "This usually means the server address contains something unexpected. Run the installer again and enter a plain hostname or IP."
+    }
 
     $proxyExe = Join-Path $InstallDir "sphurana-proxy-service.exe"
     Copy-Item (Join-Path $InstallDir "WinSW.exe") $proxyExe -Force
