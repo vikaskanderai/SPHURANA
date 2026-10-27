@@ -204,11 +204,21 @@ Caddy, as its own systemd service. One binary, one config file, and — critical
     }
 }
 
-sphurana.internal.example:8443 {
-    # Caddy issues its own certificate. Replace with
+# Port only, no hostname. Naming an address here bakes it into the config, and
+# a machine that gets its address by DHCP then stops serving the moment its
+# lease changes: the certificate matches no site and every request fails with
+# an opaque "TLS alert internal error", typically days after the engineer left.
+# A port-only address matches any Host, and on-demand issuance mints a
+# certificate for whatever name or IP a client actually asks for — so the
+# deployment survives a lease change, and works via hostname, IP or localhost.
+:8443 {
+    # Caddy issues its own certificate. Replace the whole block with
     #   tls /etc/sphurana/certs/sphurana.crt /etc/sphurana/certs/sphurana.key
-    # if the customer provided one.
-    tls internal
+    # if the customer provided one — a supplied certificate is for a fixed
+    # name, so that deployment does need a stable address.
+    tls internal {
+        on_demand
+    }
 
     handle /api/* {
         # 127.0.0.1 is required: the backend only trusts X-Forwarded-For from
@@ -262,12 +272,13 @@ WantedBy=multi-user.target
 sudo /opt/sphurana/caddy validate --config /opt/sphurana/Caddyfile --adapter caddyfile
 ```
 
-⚠️ **The site address must contain no whitespace.** It is interpolated into the
-site line, and a space there does not fail — it *splits* the line into several
-site addresses, and the extra ones silently take Caddy's default port 443. An
-address of `my server` produces a config that binds 443 and fights IIS, and
-`caddy validate` reports it as valid. The installers reject anything outside
-letters, digits, dots and hyphens for exactly this reason.
+The address you are asked for is used for the printed URL and for the
+post-install checks — not for matching requests, since the site block above
+names no host. The installers still reject anything outside letters, digits,
+dots and hyphens: whitespace in a site address does not fail but *splits* the
+line into several addresses, with the extras silently taking Caddy's default
+port 443, and `caddy validate` calls that valid. The port-only site block makes
+that unreachable in practice; the check stays as defence in depth.
 
 ```bash
 sudo systemctl daemon-reload && sudo systemctl enable --now sphurana-proxy

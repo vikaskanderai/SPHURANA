@@ -582,7 +582,9 @@ function Install-Proxy {
     $caddy = Get-Vendored "caddy.exe" "https://caddyserver.com/api/download?os=windows&arch=amd64"
 
     if ($script:SelfSigned) {
-        $tlsLine = "    tls internal"
+        # on_demand so a certificate is minted for whichever address is
+        # actually requested, not only the one configured at install time.
+        $tlsLine = "    tls internal {`n        on_demand`n    }"
     } else {
         Copy-Item $Answer.TlsCert (Join-Path $CertDir "sphurana.crt") -Force
         Copy-Item $Answer.TlsKey  (Join-Path $CertDir "sphurana.key") -Force
@@ -611,7 +613,15 @@ function Install-Proxy {
     }
 }
 
-$($Answer.Fqdn):$HttpsPort {
+# Deliberately NO hostname here, just the port. Naming the address the
+# engineer typed would bake it into the config, and a machine on DHCP then
+# stops serving the moment its lease changes - the certificate matches no
+# site, and every request dies with an opaque "TLS alert internal error"
+# days after the engineer left site. Observed on a real install.
+#
+# A port-only site address matches any Host, and on-demand issuance mints a
+# certificate for whatever name or address a client actually asks for.
+:$HttpsPort {
 $tlsLine
 
     handle /api/* {

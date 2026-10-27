@@ -742,7 +742,11 @@ install_proxy() {
   else
     # The web server issues its own certificate. Same practical result as a
     # self-signed one - browsers on other machines warn on first visit.
-    tls_line="    tls internal"
+    # on_demand so a certificate is minted for whichever address is actually
+    # requested, rather than only the one configured at install time.
+    tls_line="    tls internal {
+        on_demand
+    }"
     SELF_SIGNED=1
     ok "The web server will generate its own certificate"
   fi
@@ -768,7 +772,18 @@ install_proxy() {
     }
 }
 
-${SPH_FQDN}:${HTTPS_PORT} {
+# Deliberately NO hostname here, just the port. Naming the address the
+# engineer typed would bake it into the config, and a machine that gets its
+# address by DHCP then stops serving the moment its lease changes - the
+# certificate no longer matches any site, and every request dies with an
+# opaque "TLS alert internal error" days after the engineer left site.
+# Observed on a real install when the laptop's address moved.
+#
+# A port-only site address matches any Host, and on-demand issuance mints a
+# certificate for whatever name or address a client actually asks for. So the
+# deployment keeps working through a lease change, via hostname, via IP, or
+# via localhost, with no reinstall.
+:${HTTPS_PORT} {
 ${tls_line}
 
     handle /api/* {
